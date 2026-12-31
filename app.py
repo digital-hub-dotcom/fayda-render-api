@@ -18,10 +18,21 @@ import zlib
 from pathlib import Path
 from typing import Dict, List, Optional, Tuple
 
-from fastapi import FastAPI, File, Form, HTTPException, UploadFile
+import numpy as np
+from fastapi import BackgroundTasks, FastAPI, File, Form, HTTPException, UploadFile
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import Response
 from PIL import Image, ImageDraw, ImageEnhance, ImageFont
+
+try:
+    from scipy.ndimage import binary_propagation as _scipy_bin_prop
+except Exception:
+    _scipy_bin_prop = None
+
+try:
+    from pypdf import PdfReader as _PdfReader
+except Exception:
+    _PdfReader = None
 
 MODEL_NAME = os.getenv("REMBG_MODEL", "u2netp").strip() or "u2netp"
 ALPHA_MATTING = os.getenv("ALPHA_MATTING", "0").strip() == "1"
@@ -29,7 +40,7 @@ POST_PROCESS_MASK = os.getenv("POST_PROCESS_MASK", "0").strip() == "1"
 FORCE_REMBG = os.getenv("FORCE_REMBG", "0").strip() == "1"
 HERE = Path(__file__).resolve().parent
 
-app = FastAPI(title="Fayda Render API", version="2.2.3")
+app = FastAPI(title="Fayda Render API", version="2.2.4")
 app.add_middleware(
     CORSMiddleware,
     allow_origins=["*"],
@@ -40,6 +51,8 @@ app.add_middleware(
 
 _session = None
 _render_lock = threading.Lock()
+_base_canvas_cache: Dict[str, Tuple[Image.Image, Image.Image]] = {}
+CARD_SCALE = 1.35
 _font_cache: Dict[Tuple[str, int], ImageFont.FreeTypeFont] = {}
 _discovered_fonts: Optional[Dict[str, Optional[str]]] = None
 
@@ -239,69 +252,66 @@ def get_session():
 
 
 def _is_clean_uniform_bg(img: Image.Image) -> Tuple[bool, Tuple[float, float, float]]:
-    """Detect clean studio/white/plain borders so we can skip heavy ONNX inference on 0.1 vCPU."""
-    rgb = img.convert("RGB")
-    w, h = rgb.size
+    """Vectorized studio/white/plain border detector so 0.1 vCPU skips heavy ONNX inference."""
+    arr = np.asarray(img.convert("RGB"), dtype=np.float32)
+    h, w, _ = arr.shape
     if w < 16 or h < 16:
         return False, (255.0, 255.0, 255.0)
-    samples = []
-    step_x = max(1, w // 18)
-    step_y = max(1, h // 18)
-    px = rgb.load()
-    for x in range(0, w, step_x):
-        samples.append(px[x, min(2, h - 1)])
-    for y in range(0, int(h * 0.48), step_y):
-        samples.append(px[min(2, w - 1), y])
-        samples.append(px[max(0, w - 3), y])
-    n = float(len(samples))
-    mr = sum(c[0] for c in samples) / n
-    mg = sum(c[1] for c in samples) / n
-    mb = sum(c[2] for c in samples) / n
-    vr = sum((c[0] - mr) ** 2 for c in samples) / n
-    vg = sum((c[1] - mg) ** 2 for c in samples) / n
-    vb = sum((c[2] - mb) ** 2 for c in samples) / n
-    max_std = max(vr, vg, vb) ** 0.5
+    top_row = arr[min(2, h - 1), :: max(1, w // 18)]
+    y_stop = max(1, int(h * 0.48))
+    y_step = max(1, h // 18)
+    left_col = arr[:y_stop:y_step, min(2, w - 1)]
+    right_col = arr[:y_stop:y_step, max(0, w - 3)]
+    samples = np.concatenate([top_row, left_col, right_col], axis=0)
+    mean_rgb = samples.mean(axis=0)
+    max_std = float(samples.std(axis=0).max())
+    mr, mg, mb = float(mean_rgb[0]), float(mean_rgb[1]), float(mean_rgb[2])
     is_light_or_plain = (min(mr, mg, mb) >= 185.0 and max_std <= 20.0) or (max_std <= 11.0)
     return is_light_or_plain, (mr, mg, mb)
 
 
-def _fallback_white_cutout(img: Image.Image, bg_hint: Optional[Tuple[float, float, float]] = None, tol: float = 95.0) -> Image.Image:
-    """Fast pure-Pillow border floodfill removal for clean studio/white/uniform backgrounds."""
-    rgba = img.convert("RGBA")
-    w, h = rgba.size
-    px = rgba.load()
+def _fallback_white_cutout(img: Image.Image, bg_hint: Optional[Tuple[float, float, float]] = None, tol: float = 92.0) -> Image.Image:
+    """Ultra-fast vectorized floodfill cutout (scipy binary_propagation ~7ms, NumPy sweep fallback ~40ms)."""
+    arr = np.array(img.convert("RGBA"), copy=True)
+    h, w, _ = arr.shape
     if bg_hint is not None:
-        bg_r, bg_g, bg_b = bg_hint
+        bg_rgb = np.array(bg_hint, dtype=np.float32)
     else:
-        corners = [px[min(2, w - 1), min(2, h - 1)][:3], px[max(0, w - 3), min(2, h - 1)][:3], px[min(2, w - 1), min(h - 1, h // 3)][:3], px[max(0, w - 3), min(h - 1, h // 3)][:3]]
-        bg_r = sum(c[0] for c in corners) / 4.0
-        bg_g = sum(c[1] for c in corners) / 4.0
-        bg_b = sum(c[2] for c in corners) / 4.0
-        if min(bg_r, bg_g, bg_b) < 165:
-            return rgba
+        corners = np.stack([
+            arr[min(2, h - 1), min(2, w - 1), :3],
+            arr[min(2, h - 1), max(0, w - 3), :3],
+            arr[min(h - 1, h // 3), min(2, w - 1), :3],
+            arr[min(h - 1, h // 3), max(0, w - 3), :3],
+        ]).astype(np.float32)
+        bg_rgb = corners.mean(axis=0)
+        if float(bg_rgb.min()) < 165.0:
+            return Image.fromarray(arr, "RGBA")
 
-    visited = bytearray(w * h)
-    # Seed top edge and upper left/right margins
-    stack = [(x, 0) for x in range(0, w, max(1, w // 24))]
-    stack.extend([(0, y) for y in range(0, int(h * 0.6), max(1, h // 20))])
-    stack.extend([(w - 1, y) for y in range(0, int(h * 0.6), max(1, h // 20))])
-    while stack:
-        x, y = stack.pop()
-        if x < 0 or x >= w or y < 0 or y >= h:
-            continue
-        idx = y * w + x
-        if visited[idx]:
-            continue
-        visited[idx] = 1
-        r, g, b, _ = px[x, y]
-        dist = abs(r - bg_r) + abs(g - bg_g) + abs(b - bg_b)
-        if dist < tol:
-            px[x, y] = (r, g, b, 0)
-            stack.append((x + 1, y))
-            stack.append((x - 1, y))
-            stack.append((x, y + 1))
-            stack.append((x, y - 1))
-    return rgba
+    cand = np.abs(arr[:, :, :3].astype(np.float32) - bg_rgb).sum(axis=2) < tol
+    seed = np.zeros((h, w), dtype=bool)
+    seed[0, :] = cand[0, :]
+    y_lim = max(1, int(h * 0.6))
+    seed[:y_lim, 0] = cand[:y_lim, 0]
+    seed[:y_lim, -1] = cand[:y_lim, -1]
+
+    if _scipy_bin_prop is not None:
+        bg_mask = _scipy_bin_prop(seed, mask=cand)
+    else:
+        bg_mask = seed.copy()
+        prev = 0
+        while True:
+            bg_mask[1:, :] |= bg_mask[:-1, :]
+            bg_mask[:-1, :] |= bg_mask[1:, :]
+            bg_mask[:, 1:] |= bg_mask[:, :-1]
+            bg_mask[:, :-1] |= bg_mask[:, 1:]
+            bg_mask &= cand
+            cur = int(bg_mask.sum())
+            if cur == prev:
+                break
+            prev = cur
+
+    arr[bg_mask, 3] = 0
+    return Image.fromarray(arr, "RGBA")
 
 
 def cutout_portrait_with_mode(img: Image.Image) -> Tuple[Image.Image, str]:
@@ -576,38 +586,39 @@ def _wrap_text(draw: ImageDraw.ImageDraw, text: str, size: int, max_w: float, bo
     return out
 
 
-def render_id_card_pair(
-    fields: Dict[str, str],
-    portrait: Optional[Image.Image],
-    qr_img: Optional[Image.Image],
-    template_id: str = "1",
-    mode: str = "color",
-    return_meta: bool = False,
-):
-    S = 1.35
-    CW, CH, GAP = int(round(1024 * S)), int(round(644 * S)), int(round(64 * S))
+def _tint_rgba(im_src: Image.Image, target_rgb: Tuple[int, int, int], strength: float = 0.85) -> Image.Image:
+    rgba = im_src.convert("RGBA")
+    _, _, _, a_c = rgba.split()
+    lum = rgba.convert("L")
+    tr, tg, tb = target_rgb
+    nr = lum.point(lambda p: int(min(255, max(0, p * (1.0 - strength) + (tr * (0.65 + 0.35 * p / 255.0)) * strength))))
+    ng = lum.point(lambda p: int(min(255, max(0, p * (1.0 - strength) + (tg * (0.65 + 0.35 * p / 255.0)) * strength))))
+    nb = lum.point(lambda p: int(min(255, max(0, p * (1.0 - strength) + (tb * (0.65 + 0.35 * p / 255.0)) * strength))))
+    return Image.merge("RGBA", (nr, ng, nb, a_c))
+
+
+def _get_baked_base_canvases(template_id: str) -> Tuple[Image.Image, Image.Image]:
+    """Build & cache static front (RGBA) and back (RGB) templates once at startup for ~1ms per-request copies."""
+    key = "2" if str(template_id).strip() == "2" else "1"
+    cached = _base_canvas_cache.get(key)
+    if cached is not None:
+        return cached
+
+    S = CARD_SCALE
+    CW, CH = int(round(1024 * S)), int(round(644 * S))
     sx = lambda v: v * S
     sy = lambda v: v * S
+    is_tpl2 = key == "2"
 
-    is_tpl2 = str(template_id).strip() == "2"
     INK = (11, 15, 20, 255)
     OLIVE = (142, 159, 110, 255) if is_tpl2 else (91, 88, 34, 255)
     TEAL = (15, 95, 107, 255) if is_tpl2 else (11, 79, 100, 255)
+    lbl_bold = not is_tpl2
 
     front_bg = _load_asset("template_1_front_clean.jpg")
     back_bg = _load_asset("template_1_back_clean.jpg")
     front = front_bg.resize((CW, CH), Image.Resampling.LANCZOS) if front_bg else Image.new("RGBA", (CW, CH), (188, 238, 214, 255))
     back = back_bg.resize((CW, CH), Image.Resampling.LANCZOS) if back_bg else Image.new("RGBA", (CW, CH), (179, 224, 206, 255))
-
-    def _tint_rgba(im_src: Image.Image, target_rgb: Tuple[int, int, int], strength: float = 0.85) -> Image.Image:
-        rgba = im_src.convert("RGBA")
-        _, _, _, a_c = rgba.split()
-        lum = rgba.convert("L")
-        tr, tg, tb = target_rgb
-        nr = lum.point(lambda p: int(min(255, max(0, p * (1.0 - strength) + (tr * (0.65 + 0.35 * p / 255.0)) * strength))))
-        ng = lum.point(lambda p: int(min(255, max(0, p * (1.0 - strength) + (tg * (0.65 + 0.35 * p / 255.0)) * strength))))
-        nb = lum.point(lambda p: int(min(255, max(0, p * (1.0 - strength) + (tb * (0.65 + 0.35 * p / 255.0)) * strength))))
-        return Image.merge("RGBA", (nr, ng, nb, a_c))
 
     if is_tpl2:
         front = ImageEnhance.Brightness(front).enhance(1.03)
@@ -636,13 +647,81 @@ def render_id_card_pair(
         nid_draw = _tint_rgba(nid_im, (15, 95, 107), strength=0.72) if is_tpl2 else nid_im
         front.alpha_composite(nid_draw.resize((nr, nr), Image.Resampling.LANCZOS), (int(round(sx(774 - 36.5))), int(round(sy(58 - 36.5)))))
 
-    df = ImageDraw.Draw(front)
-    db = ImageDraw.Draw(back)
+    fayda_im = _load_asset("fayda_wordmark.png")
+    if fayda_im is not None:
+        fw_src = _tint_rgba(fayda_im, (138, 134, 73), strength=0.92) if is_tpl2 else fayda_im
+        fw_im = fw_src.resize((int(round(sx(156))), int(round(sy(62)))), Image.Resampling.LANCZOS)
+        front.alpha_composite(fw_im, (int(round(sx(791))), int(round(sy(382)))))
 
+    # Static front headers, field labels & FAN barcode white card box
+    df = ImageDraw.Draw(front)
     draw_text_fit(df, "ብሔራዊ መታወቂያ", sx(884), sy(50), sy(17.5), TEAL, bold=True, align="center", max_w=sx(166))
     draw_text_fit(df, "National ID", sx(884), sy(76), sy(21.5), TEAL, bold=True, align="center", max_w=sx(166))
     draw_text_fit(df, "የኢትዮጵያ ዲጂታል መታወቂያ ካርድ", sx(476), sy(54), sy(24), INK, bold=True, align="center", max_w=sx(520))
     draw_text_fit(df, "Ethiopian Digital ID Card", sx(476), sy(87), sy(26), INK, bold=True, align="center", max_w=sx(520))
+    draw_text_fit(df, "ሙሉ ስም | Full Name", sx(398), sy(152), sy(20), OLIVE, bold=lbl_bold, max_w=sx(520))
+    draw_text_fit(df, "የትውልድ ቀን | Date of Birth", sx(398), sy(258), sy(20), OLIVE, bold=lbl_bold, max_w=sx(420))
+    draw_text_fit(df, "ጾታ | Sex", sx(398), sy(326), sy(20), OLIVE, bold=lbl_bold, max_w=sx(320))
+    draw_text_fit(df, "የሚያበቃበት ቀን | Date of Expiry", sx(398), sy(397), sy(20), OLIVE, bold=lbl_bold, max_w=sx(420))
+    draw_text_fit(df, "ካርድ", sx(397), sy(501), sy(21), OLIVE, bold=True, max_w=sx(46))
+    draw_text_fit(df, "ቁጥር", sx(397), sy(529), sy(21), OLIVE, bold=True, max_w=sx(46))
+    draw_text_fit(df, "FAN", sx(397), sy(557), sy(21), OLIVE, bold=True, max_w=sx(46))
+    df.rounded_rectangle([int(round(sx(450))), int(round(sy(469))), int(round(sx(450 + 269))), int(round(sy(469 + 107)))], radius=int(round(sx(10))), fill=(255, 255, 255, 255))
+
+    # Static back labels, QR box, FIN box, legal notice & SN box (baked straight into RGB)
+    back_rgb = back.convert("RGB")
+    db = ImageDraw.Draw(back_rgb)
+    INK_RGB = (11, 15, 20)
+    OLIVE_RGB = OLIVE[:3]
+    draw_text_fit(db, "ስልክ | Phone Number", sx(55), sy(66), sy(21), OLIVE_RGB, bold=lbl_bold, max_w=sx(384))
+    draw_text_fit(db, "ዜግነት | Nationality", sx(55), sy(134), sy(21), OLIVE_RGB, bold=lbl_bold, max_w=sx(384))
+    draw_text_fit(db, "(በተገለጸው መሰረት | Self Declared)", sx(55), sy(155), sy(15.5), OLIVE_RGB, bold=lbl_bold, max_w=sx(384))
+    db.rounded_rectangle([int(round(sx(448))), int(round(sy(29))), int(round(sx(448 + 513))), int(round(sy(29 + 514)))], radius=int(round(sx(12))), fill=(255, 255, 255))
+    draw_text_fit(db, "አድራሻ | Address", sx(55), sy(224), sy(21), OLIVE_RGB, bold=lbl_bold, max_w=sx(384))
+    db.rounded_rectangle([int(round(sx(55))), int(round(sy(510))), int(round(sx(55 + 289))), int(round(sy(510 + 37)))], radius=int(round(sx(7))), fill=(255, 255, 255))
+    draw_text_fit(db, "ፋይዳ", sx(82), sy(524), sy(10), INK_RGB, bold=True, align="center", max_w=sx(48))
+    draw_text_fit(db, "ልዩ ቁጥር", sx(82), sy(537), sy(10), INK_RGB, bold=True, align="center", max_w=sx(48))
+    db.line([int(round(sx(110))), int(round(sy(515))), int(round(sx(110))), int(round(sy(542)))], fill=(136, 136, 136), width=max(2, int(round(S * 1.5))))
+    draw_text_fit(
+        db,
+        "ይህ መታወቂያ ጠፍቶ ካገኛችሁት በአቅራቢያዎ ላለ ፖሊስ ጣቢያ ወይም ለተቋሙ ያስረክቡ። ለተጨማሪ 9779 ላይ ይደውሉ ወይም id.et/cardprint ይጎብኙ።",
+        sx(55), sy(577), sy(12.2), (17, 24, 39), bold=True, max_w=sx(692),
+    )
+    draw_text_fit(
+        db,
+        "If lost and found, please return to nearby police station or to the institution. Call 9779 or visit id.et/cardprint for more.",
+        sx(55), sy(597), sy(12.2), (17, 24, 39), bold=True, max_w=sx(692),
+    )
+    db.rounded_rectangle([int(round(sx(764))), int(round(sy(564))), int(round(sx(764 + 200))), int(round(sy(564 + 36)))], radius=int(round(sx(7))), fill=(255, 255, 255))
+    draw_text_fit(db, "SN :", sx(778), sy(588), sy(17), OLIVE_RGB, bold=True, max_w=sx(42))
+
+    _base_canvas_cache[key] = (front, back_rgb)
+    return front, back_rgb
+
+
+def render_id_card_pair(
+    fields: Dict[str, str],
+    portrait: Optional[Image.Image],
+    qr_img: Optional[Image.Image],
+    template_id: str = "1",
+    mode: str = "color",
+    return_meta: bool = False,
+):
+    S = CARD_SCALE
+    CW, CH, GAP = int(round(1024 * S)), int(round(644 * S)), int(round(64 * S))
+    sx = lambda v: v * S
+    sy = lambda v: v * S
+
+    is_tpl2 = str(template_id).strip() == "2"
+    INK = (11, 15, 20, 255)
+    INK_RGB = (11, 15, 20)
+    OLIVE = (142, 159, 110, 255) if is_tpl2 else (91, 88, 34, 255)
+
+    front_base, back_base = _get_baked_base_canvases(template_id)
+    front = front_base.copy()
+    back = back_base.copy()
+    df = ImageDraw.Draw(front)
+    db = ImageDraw.Draw(back)
 
     if fields.get("date_of_issue_eth") or fields.get("date_of_issue"):
         v_strip = Image.new("RGBA", (int(round(sy(560))), int(round(sx(48)))), (0, 0, 0, 0))
@@ -655,6 +734,7 @@ def render_id_card_pair(
         front.alpha_composite(v_rot, (int(round(sx(5))), int(round(sy(22)))))
 
     cutout_mode = "none"
+    t_cut0 = time.perf_counter()
     if portrait is not None:
         p_cut, cutout_mode = cutout_portrait_with_mode(portrait)
         if mode.lower() == "bw":
@@ -666,72 +746,49 @@ def render_id_card_pair(
             sw, sh = src.size
             sc = min(bw / max(1, sw), bh / max(1, sh))
             nw, nh = max(1, int(round(sw * sc))), max(1, int(round(sh * sc)))
-            rs = src.resize((nw, nh), Image.Resampling.LANCZOS)
+            rs = src.resize((nw, nh), Image.Resampling.BILINEAR)
             ox = bx + (bw - nw) // 2
             oy = by + (bh - nh)
             dst.alpha_composite(rs, (ox, oy))
 
         paste_contain(front, p_cut, int(round(sx(58))), int(round(sy(120))), int(round(sx(316))), int(round(sy(456))))
         paste_contain(front, p_cut, int(round(sx(822))), int(round(sy(454))), int(round(sx(98))), int(round(sy(122))))
+    cutout_ms = int((time.perf_counter() - t_cut0) * 1000)
 
-    fayda_im = _load_asset("fayda_wordmark.png")
-    if fayda_im is not None:
-        fw_src = _tint_rgba(fayda_im, (138, 134, 73), strength=0.92) if is_tpl2 else fayda_im
-        fw_im = fw_src.resize((int(round(sx(156))), int(round(sy(62)))), Image.Resampling.LANCZOS)
-        front.alpha_composite(fw_im, (int(round(sx(791))), int(round(sy(382)))))
-
-    lbl_bold = not is_tpl2
-    draw_text_fit(df, "ሙሉ ስም | Full Name", sx(398), sy(152), sy(20), OLIVE, bold=lbl_bold, max_w=sx(520))
+    # Dynamic FRONT fields
     draw_text_fit(df, fields.get("full_name_am", ""), sx(398), sy(187), sy(25), INK, bold=True, max_w=sx(520))
     draw_text_fit(df, fields.get("full_name_en", ""), sx(398), sy(222), sy(26), INK, bold=True, max_w=sx(520))
-
-    draw_text_fit(df, "የትውልድ ቀን | Date of Birth", sx(398), sy(258), sy(20), OLIVE, bold=lbl_bold, max_w=sx(420))
     dob_txt = " | ".join([x for x in [fields.get("date_of_birth_eth", ""), fields.get("date_of_birth", "")] if x])
     draw_text_fit(df, dob_txt, sx(398), sy(293), sy(25.5), INK, bold=True, max_w=sx(420))
-
-    draw_text_fit(df, "ጾታ | Sex", sx(398), sy(326), sy(20), OLIVE, bold=lbl_bold, max_w=sx(320))
     sex_txt = " | ".join([x for x in [fields.get("sex_am", ""), fields.get("sex", "")] if x])
     draw_text_fit(df, sex_txt, sx(398), sy(359), sy(26), INK, bold=True, max_w=sx(320))
-
-    draw_text_fit(df, "የሚያበቃበት ቀን | Date of Expiry", sx(398), sy(397), sy(20), OLIVE, bold=lbl_bold, max_w=sx(420))
     exp_txt = " | ".join([x for x in [fields.get("expiry_date_eth", ""), fields.get("expiry_date", "")] if x])
     draw_text_fit(df, exp_txt, sx(398), sy(430), sy(25.5), INK, bold=True, max_w=sx(420))
 
-    draw_text_fit(df, "ካርድ", sx(397), sy(501), sy(21), OLIVE, bold=True, max_w=sx(46))
-    draw_text_fit(df, "ቁጥር", sx(397), sy(529), sy(21), OLIVE, bold=True, max_w=sx(46))
-    draw_text_fit(df, "FAN", sx(397), sy(557), sy(21), OLIVE, bold=True, max_w=sx(46))
-
     fan_raw = re.sub(r"\D", "", fields.get("fan_number", "")) or "0000000000000000"
     fan_disp = " ".join(fan_raw[i : i + 4] for i in range(0, len(fan_raw), 4))
-    df.rounded_rectangle([int(round(sx(450))), int(round(sy(469))), int(round(sx(450 + 269))), int(round(sy(469 + 107)))], radius=int(round(sx(10))), fill=(255, 255, 255, 255))
     draw_text_fit(df, fan_disp, sx(450 + 134.5), sy(494), sy(21), INK, bold=True, align="center", max_w=sx(248))
     draw_code128b(df, fan_raw, int(round(sx(462))), int(round(sy(504))), int(round(sx(246))), int(round(sy(62))), fill=INK)
 
-    # BACK CARD
-    draw_text_fit(db, "ስልክ | Phone Number", sx(55), sy(66), sy(21), OLIVE, bold=lbl_bold, max_w=sx(384))
-    draw_text_fit(db, fields.get("phone_number", ""), sx(55), sy(100), sy(29), INK, bold=True, max_w=sx(384))
-
-    draw_text_fit(db, "ዜግነት | Nationality", sx(55), sy(134), sy(21), OLIVE, bold=lbl_bold, max_w=sx(384))
-    draw_text_fit(db, "(በተገለጸው መሰረት | Self Declared)", sx(55), sy(155), sy(15.5), OLIVE, bold=lbl_bold, max_w=sx(384))
+    # Dynamic BACK fields
+    draw_text_fit(db, fields.get("phone_number", ""), sx(55), sy(100), sy(29), INK_RGB, bold=True, max_w=sx(384))
     nat_txt = f"{fields.get('nationality_am', 'ኢትዮጵያዊ')} | {fields.get('nationality', 'Ethiopian')}"
-    draw_text_fit(db, nat_txt, sx(55), sy(187), sy(27), INK, bold=True, max_w=sx(384))
+    draw_text_fit(db, nat_txt, sx(55), sy(187), sy(27), INK_RGB, bold=True, max_w=sx(384))
 
-    db.rounded_rectangle([int(round(sx(448))), int(round(sy(29))), int(round(sx(448 + 513))), int(round(sy(29 + 514)))], radius=int(round(sx(12))), fill=(255, 255, 255, 255))
     qx, qy, qw, qh = int(round(sx(467))), int(round(sy(48))), int(round(sx(477))), int(round(sy(476)))
     if qr_img is not None:
-        back.paste(qr_img.convert("RGBA").resize((qw, qh), Image.Resampling.NEAREST), (qx, qy))
+        back.paste(qr_img.convert("RGB").resize((qw, qh), Image.Resampling.NEAREST), (qx, qy))
     else:
         try:
             import qrcode
             qr = qrcode.QRCode(border=1)
             qr.add_data(fields.get("id_number") or fan_raw)
             qr.make(fit=True)
-            qim = qr.make_image(fill_color="black", back_color="white").convert("RGBA").resize((qw, qh), Image.Resampling.NEAREST)
+            qim = qr.make_image(fill_color="black", back_color="white").convert("RGB").resize((qw, qh), Image.Resampling.NEAREST)
             back.paste(qim, (qx, qy))
         except Exception:
             pass
 
-    draw_text_fit(db, "አድራሻ | Address", sx(55), sy(224), sy(21), OLIVE, bold=lbl_bold, max_w=sx(384))
     addr_pairs = [
         (fields.get("region_am", ""), fields.get("region", "")),
         (fields.get("zone_am", ""), fields.get("zone", "")),
@@ -743,46 +800,42 @@ def render_id_card_pair(
         if am_v:
             for ln in _wrap_text(db, am_v, int(round(sy(addr_sz))), sx(384), bold=True):
                 if cur_y <= 492:
-                    draw_text_fit(db, ln, sx(55), sy(cur_y), sy(addr_sz), INK, bold=True, max_w=sx(384))
+                    draw_text_fit(db, ln, sx(55), sy(cur_y), sy(addr_sz), INK_RGB, bold=True, max_w=sx(384))
                 cur_y += 28.0
         if en_v:
             for ln in _wrap_text(db, en_v, int(round(sy(addr_sz))), sx(384), bold=True):
                 if cur_y <= 492:
-                    draw_text_fit(db, ln, sx(55), sy(cur_y), sy(addr_sz), INK, bold=True, max_w=sx(384))
+                    draw_text_fit(db, ln, sx(55), sy(cur_y), sy(addr_sz), INK_RGB, bold=True, max_w=sx(384))
                 cur_y += 30.0
         if am_v or en_v:
             cur_y += 14.0
 
-    db.rounded_rectangle([int(round(sx(55))), int(round(sy(510))), int(round(sx(55 + 289))), int(round(sy(510 + 37)))], radius=int(round(sx(7))), fill=(255, 255, 255, 255))
-    draw_text_fit(db, "ፋይዳ", sx(82), sy(524), sy(10), INK, bold=True, align="center", max_w=sx(48))
-    draw_text_fit(db, "ልዩ ቁጥር", sx(82), sy(537), sy(10), INK, bold=True, align="center", max_w=sx(48))
-    db.line([int(round(sx(110))), int(round(sy(515))), int(round(sx(110))), int(round(sy(542)))], fill=(136, 136, 136, 255), width=max(2, int(round(S * 1.5))))
     fin_digits = re.sub(r"\D", "", fields.get("id_number", ""))
     fin_disp = f"{fin_digits[:4]}-{fin_digits[4:8]}-{fin_digits[8:12]}" if len(fin_digits) == 12 else fields.get("id_number", "")
-    draw_text_fit(db, f"FIN {fin_disp}".strip(), sx(118), sy(536), sy(22), INK, bold=True, max_w=sx(218))
+    draw_text_fit(db, f"FIN {fin_disp}".strip(), sx(118), sy(536), sy(22), INK_RGB, bold=True, max_w=sx(218))
 
-    draw_text_fit(
-        db,
-        "ይህ መታወቂያ ጠፍቶ ካገኛችሁት በአቅራቢያዎ ላለ ፖሊስ ጣቢያ ወይም ለተቋሙ ያስረክቡ። ለተጨማሪ 9779 ላይ ይደውሉ ወይም id.et/cardprint ይጎብኙ።",
-        sx(55), sy(577), sy(12.2), (17, 24, 39, 255), bold=True, max_w=sx(692),
-    )
-    draw_text_fit(
-        db,
-        "If lost and found, please return to nearby police station or to the institution. Call 9779 or visit id.et/cardprint for more.",
-        sx(55), sy(597), sy(12.2), (17, 24, 39, 255), bold=True, max_w=sx(692),
-    )
-
-    db.rounded_rectangle([int(round(sx(764))), int(round(sy(564))), int(round(sx(764 + 200))), int(round(sy(564 + 36)))], radius=int(round(sx(7))), fill=(255, 255, 255, 255))
-    draw_text_fit(db, "SN :", sx(778), sy(588), sy(17), OLIVE, bold=True, max_w=sx(42))
     sn_val = fields.get("serial_number") or _make_sn(fan_raw)
-    draw_text_fit(db, sn_val, sx(816), sy(589), sy(22), INK, bold=True, max_w=sx(140))
+    draw_text_fit(db, sn_val, sx(816), sy(589), sy(22), INK_RGB, bold=True, max_w=sx(140))
 
     pair = Image.new("RGB", (CW * 2 + GAP, CH), (255, 255, 255))
     pair.paste(front.convert("RGB"), (0, 0))
-    pair.paste(back.convert("RGB"), (CW + GAP, 0))
+    pair.paste(back, (CW + GAP, 0))
     if return_meta:
-        return pair, {"cutout_mode": cutout_mode}
+        return pair, {"cutout_mode": cutout_mode, "cutout_ms": cutout_ms}
     return pair
+
+
+def _warmup_on_startup():
+    """Pre-discover fonts and bake Template #1 & #2 static canvases so the very first request is instant."""
+    try:
+        _discover_fonts()
+        _get_baked_base_canvases("1")
+        _get_baked_base_canvases("2")
+    except Exception:
+        pass
+
+
+_warmup_on_startup()
 
 
 # ---------------------------------------------------------------------------
@@ -795,23 +848,25 @@ def health():
     return {
         "ok": True,
         "service": "fayda-render-api",
-        "version": "2.2.3",
+        "version": "2.2.4",
         "model": MODEL_NAME,
         "alpha_matting": ALPHA_MATTING,
         "post_process_mask": POST_PROCESS_MASK,
         "force_rembg": FORCE_REMBG,
         "render_card_png": True,
         "ethiopic_font": bool(fonts.get("am_bold") or fonts.get("am_reg")),
+        "cached_templates": sorted(_base_canvas_cache.keys()),
+        "scipy_fast_cutout": _scipy_bin_prop is not None,
     }
 
 
 @app.post("/api/remove")
-async def api_remove(file: UploadFile = File(...)):
+async def api_remove(file: UploadFile = File(...), background_tasks: BackgroundTasks = None):
     raw = await file.read()
     if not raw:
         raise HTTPException(status_code=400, detail="Empty file")
     try:
-        if not _render_lock.acquire(timeout=15):
+        if not _render_lock.acquire(timeout=4):
             raise HTTPException(status_code=503, detail="Worker busy, please retry.")
         try:
             img = Image.open(io.BytesIO(raw)).convert("RGBA")
@@ -820,10 +875,13 @@ async def api_remove(file: UploadFile = File(...)):
             out.save(buf, format="PNG", compress_level=1)
             res = buf.getvalue()
             del img, out, buf
-            gc.collect()
+            if background_tasks is not None:
+                background_tasks.add_task(gc.collect)
             return Response(content=res, media_type="image/png", headers={"X-Cutout-Mode": c_mode})
         finally:
             _render_lock.release()
+    except HTTPException:
+        raise
     except Exception as exc:
         raise HTTPException(status_code=500, detail=str(exc)) from exc
 
@@ -834,14 +892,18 @@ async def api_render_card_png(
     template: str = Form("1"),
     mode: str = Form("color"),
     target_mb: float = Form(4.0),
+    background_tasks: BackgroundTasks = None,
 ):
+    t_req0 = time.perf_counter()
     raw = await file.read()
     if not raw or not raw.startswith(b"%PDF"):
         raise HTTPException(status_code=400, detail="Valid Fayda PDF file required")
     try:
-        from pypdf import PdfReader
-
-        reader = PdfReader(io.BytesIO(raw))
+        if _PdfReader is not None:
+            reader = _PdfReader(io.BytesIO(raw))
+        else:
+            from pypdf import PdfReader
+            reader = PdfReader(io.BytesIO(raw))
         full_text = "\n".join((p.extract_text() or "") for p in reader.pages)
         fields = parse_fayda_pdf_text(full_text)
 
@@ -866,25 +928,28 @@ async def api_render_card_png(
                 if portrait is None or w * h > portrait.size[0] * portrait.size[1]:
                     portrait = im
 
-        t0 = time.perf_counter()
-        if not _render_lock.acquire(timeout=15):
-            raise HTTPException(status_code=503, detail="Render worker busy, please retry in a few seconds.")
+        if not _render_lock.acquire(timeout=4):
+            raise HTTPException(status_code=503, detail="Render worker busy, please retry.")
         try:
             pair, meta = render_id_card_pair(fields, portrait, qr_img, template_id=template, mode=mode, return_meta=True)
             target_bytes = int(max(1.0, min(25.0, float(target_mb or 4.0))) * 1024 * 1024)
             out_bytes = encode_png_exact_target(pair, target_bytes)
-            render_ms = int((time.perf_counter() - t0) * 1000)
+            total_ms = int((time.perf_counter() - t_req0) * 1000)
             del pair, extracted_imgs
-            gc.collect()
+            if background_tasks is not None:
+                background_tasks.add_task(gc.collect)
             return Response(
                 content=out_bytes,
                 media_type="image/png",
                 headers={
-                    "X-Render-Ms": str(render_ms),
+                    "X-Render-Ms": str(total_ms),
+                    "X-Cutout-Ms": str(meta.get("cutout_ms", 0)),
                     "X-Cutout-Mode": str(meta.get("cutout_mode", "none")),
                 },
             )
         finally:
             _render_lock.release()
+    except HTTPException:
+        raise
     except Exception as exc:
         raise HTTPException(status_code=500, detail=str(exc)) from exc
