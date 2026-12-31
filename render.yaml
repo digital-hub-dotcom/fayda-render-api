@@ -1,0 +1,15 @@
+services:
+  - type: web
+    name: fayda-render-api
+    runtime: docker
+    plan: free
+    healthCheckPath: /health
+    envVars:
+      - key: REMBG_MODEL
+        value: u2netp
+      - key: ALPHA_MATTING
+        value: "0"
+      - key: OMP_NUM_THREADS
+        value: "1"
+      - key: ORT_NUM_THREADS
+        value: "1"
