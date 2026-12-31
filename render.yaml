@@ -9,7 +9,15 @@ services:
         value: u2netp
       - key: ALPHA_MATTING
         value: "0"
+      - key: POST_PROCESS_MASK
+        value: "0"
+      - key: FORCE_REMBG
+        value: "0"
       - key: OMP_NUM_THREADS
         value: "1"
       - key: ORT_NUM_THREADS
         value: "1"
+      - key: MALLOC_ARENA_MAX
+        value: "2"
+      - key: U2NET_HOME
+        value: /app/.u2net

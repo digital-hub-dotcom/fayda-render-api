@@ -12,6 +12,8 @@ import io
 import os
 import re
 import struct
+import threading
+import time
 import zlib
 from pathlib import Path
 from typing import Dict, List, Optional, Tuple
@@ -23,9 +25,11 @@ from PIL import Image, ImageDraw, ImageEnhance, ImageFont
 
 MODEL_NAME = os.getenv("REMBG_MODEL", "u2netp").strip() or "u2netp"
 ALPHA_MATTING = os.getenv("ALPHA_MATTING", "0").strip() == "1"
+POST_PROCESS_MASK = os.getenv("POST_PROCESS_MASK", "0").strip() == "1"
+FORCE_REMBG = os.getenv("FORCE_REMBG", "0").strip() == "1"
 HERE = Path(__file__).resolve().parent
 
-app = FastAPI(title="Fayda Render API", version="2.2.1")
+app = FastAPI(title="Fayda Render API", version="2.2.3")
 app.add_middleware(
     CORSMiddleware,
     allow_origins=["*"],
@@ -35,6 +39,7 @@ app.add_middleware(
 )
 
 _session = None
+_render_lock = threading.Lock()
 _font_cache: Dict[Tuple[str, int], ImageFont.FreeTypeFont] = {}
 _discovered_fonts: Optional[Dict[str, Optional[str]]] = None
 
@@ -233,20 +238,53 @@ def get_session():
     return _session
 
 
-def _fallback_white_cutout(img: Image.Image) -> Image.Image:
-    """Fast pure-Pillow border floodfill removal for clean studio/white backgrounds if rembg is unavailable."""
+def _is_clean_uniform_bg(img: Image.Image) -> Tuple[bool, Tuple[float, float, float]]:
+    """Detect clean studio/white/plain borders so we can skip heavy ONNX inference on 0.1 vCPU."""
+    rgb = img.convert("RGB")
+    w, h = rgb.size
+    if w < 16 or h < 16:
+        return False, (255.0, 255.0, 255.0)
+    samples = []
+    step_x = max(1, w // 18)
+    step_y = max(1, h // 18)
+    px = rgb.load()
+    for x in range(0, w, step_x):
+        samples.append(px[x, min(2, h - 1)])
+    for y in range(0, int(h * 0.48), step_y):
+        samples.append(px[min(2, w - 1), y])
+        samples.append(px[max(0, w - 3), y])
+    n = float(len(samples))
+    mr = sum(c[0] for c in samples) / n
+    mg = sum(c[1] for c in samples) / n
+    mb = sum(c[2] for c in samples) / n
+    vr = sum((c[0] - mr) ** 2 for c in samples) / n
+    vg = sum((c[1] - mg) ** 2 for c in samples) / n
+    vb = sum((c[2] - mb) ** 2 for c in samples) / n
+    max_std = max(vr, vg, vb) ** 0.5
+    is_light_or_plain = (min(mr, mg, mb) >= 185.0 and max_std <= 20.0) or (max_std <= 11.0)
+    return is_light_or_plain, (mr, mg, mb)
+
+
+def _fallback_white_cutout(img: Image.Image, bg_hint: Optional[Tuple[float, float, float]] = None, tol: float = 95.0) -> Image.Image:
+    """Fast pure-Pillow border floodfill removal for clean studio/white/uniform backgrounds."""
     rgba = img.convert("RGBA")
     w, h = rgba.size
     px = rgba.load()
-    corners = [px[2, 2][:3], px[w - 3, 2][:3], px[2, min(h - 1, h // 3)][:3], px[w - 3, min(h - 1, h // 3)][:3]]
-    bg_r = sum(c[0] for c in corners) / 4.0
-    bg_g = sum(c[1] for c in corners) / 4.0
-    bg_b = sum(c[2] for c in corners) / 4.0
-    if min(bg_r, bg_g, bg_b) < 165:
-        return rgba
+    if bg_hint is not None:
+        bg_r, bg_g, bg_b = bg_hint
+    else:
+        corners = [px[min(2, w - 1), min(2, h - 1)][:3], px[max(0, w - 3), min(2, h - 1)][:3], px[min(2, w - 1), min(h - 1, h // 3)][:3], px[max(0, w - 3), min(h - 1, h // 3)][:3]]
+        bg_r = sum(c[0] for c in corners) / 4.0
+        bg_g = sum(c[1] for c in corners) / 4.0
+        bg_b = sum(c[2] for c in corners) / 4.0
+        if min(bg_r, bg_g, bg_b) < 165:
+            return rgba
 
     visited = bytearray(w * h)
-    stack = [(0, 0), (w - 1, 0), (0, h // 2), (w - 1, h // 2)]
+    # Seed top edge and upper left/right margins
+    stack = [(x, 0) for x in range(0, w, max(1, w // 24))]
+    stack.extend([(0, y) for y in range(0, int(h * 0.6), max(1, h // 20))])
+    stack.extend([(w - 1, y) for y in range(0, int(h * 0.6), max(1, h // 20))])
     while stack:
         x, y = stack.pop()
         if x < 0 or x >= w or y < 0 or y >= h:
@@ -255,9 +293,9 @@ def _fallback_white_cutout(img: Image.Image) -> Image.Image:
         if visited[idx]:
             continue
         visited[idx] = 1
-        r, g, b, a = px[x, y]
+        r, g, b, _ = px[x, y]
         dist = abs(r - bg_r) + abs(g - bg_g) + abs(b - bg_b)
-        if dist < 95:
+        if dist < tol:
             px[x, y] = (r, g, b, 0)
             stack.append((x + 1, y))
             stack.append((x - 1, y))
@@ -266,29 +304,43 @@ def _fallback_white_cutout(img: Image.Image) -> Image.Image:
     return rgba
 
 
-def cutout_portrait(img: Image.Image) -> Image.Image:
+def cutout_portrait_with_mode(img: Image.Image) -> Tuple[Image.Image, str]:
+    work = img.convert("RGBA")
+    if max(work.size) > 512:
+        work.thumbnail((512, 512), Image.Resampling.LANCZOS)
+
+    # Fast path: clean studio/white/uniform backgrounds skip heavy ONNX inference on Render Free (0.1 vCPU)
+    if not FORCE_REMBG:
+        is_uniform, bg_rgb = _is_clean_uniform_bg(work)
+        if is_uniform:
+            return _fallback_white_cutout(work, bg_hint=bg_rgb, tol=92.0), "fast-uniform"
+
     try:
         from rembg import remove
-        work = img.convert("RGBA")
-        if max(work.size) > 768:
-            work.thumbnail((768, 768), Image.Resampling.LANCZOS)
         sess = get_session()
         if ALPHA_MATTING:
             try:
-                return remove(
+                out = remove(
                     work,
                     session=sess,
                     alpha_matting=True,
                     alpha_matting_foreground_threshold=240,
                     alpha_matting_background_threshold=10,
                     alpha_matting_erode_size=8,
-                    post_process_mask=True,
+                    post_process_mask=POST_PROCESS_MASK,
                 )
+                return out, "rembg-matting"
             except Exception:
                 pass
-        return remove(work, session=sess, alpha_matting=False, post_process_mask=True)
+        out = remove(work, session=sess, alpha_matting=False, post_process_mask=POST_PROCESS_MASK)
+        return out, "rembg"
     except Exception:
-        return _fallback_white_cutout(img)
+        return _fallback_white_cutout(work), "fallback"
+
+
+def cutout_portrait(img: Image.Image) -> Image.Image:
+    out, _ = cutout_portrait_with_mode(img)
+    return out
 
 
 # ---------------------------------------------------------------------------
@@ -311,22 +363,21 @@ def pad_png_bytes(png_bytes: bytes, target_bytes: int) -> bytes:
 
 
 def encode_png_exact_target(im: Image.Image, target_bytes: int) -> bytes:
-    """Encode crisp RGB PNG and fit cleanly to target_bytes (e.g. exact 4.0 MB)."""
-    cur = im
-    for lvl in (6, 9):
+    """Encode crisp RGB PNG fast (compress_level=1 first) and pad to exact target_bytes."""
+    for lvl in (1, 3):
         buf = io.BytesIO()
-        cur.save(buf, format="PNG", compress_level=lvl)
+        im.save(buf, format="PNG", compress_level=lvl)
         raw = buf.getvalue()
         if len(raw) <= target_bytes:
             return pad_png_bytes(raw, target_bytes)
-    # If high-detail image still slightly exceeds target_bytes, trim scale gently while staying >350 DPI
+    # Trim gently only if still above target_bytes
     scale = 0.90
     while scale >= 0.65:
         nw = max(1200, int(round(im.size[0] * scale)))
         nh = max(400, int(round(im.size[1] * scale)))
         resized = im.resize((nw, nh), Image.Resampling.LANCZOS)
         buf = io.BytesIO()
-        resized.save(buf, format="PNG", compress_level=6)
+        resized.save(buf, format="PNG", compress_level=1)
         raw = buf.getvalue()
         if len(raw) <= target_bytes:
             return pad_png_bytes(raw, target_bytes)
@@ -531,8 +582,9 @@ def render_id_card_pair(
     qr_img: Optional[Image.Image],
     template_id: str = "1",
     mode: str = "color",
-) -> Image.Image:
-    S = 1.65
+    return_meta: bool = False,
+):
+    S = 1.35
     CW, CH, GAP = int(round(1024 * S)), int(round(644 * S)), int(round(64 * S))
     sx = lambda v: v * S
     sy = lambda v: v * S
@@ -602,8 +654,9 @@ def render_id_card_pair(
         v_rot = v_strip.rotate(90, expand=True)
         front.alpha_composite(v_rot, (int(round(sx(5))), int(round(sy(22)))))
 
+    cutout_mode = "none"
     if portrait is not None:
-        p_cut = cutout_portrait(portrait)
+        p_cut, cutout_mode = cutout_portrait_with_mode(portrait)
         if mode.lower() == "bw":
             alpha = p_cut.split()[-1]
             p_cut = p_cut.convert("L").convert("RGBA")
@@ -727,6 +780,8 @@ def render_id_card_pair(
     pair = Image.new("RGB", (CW * 2 + GAP, CH), (255, 255, 255))
     pair.paste(front.convert("RGB"), (0, 0))
     pair.paste(back.convert("RGB"), (CW + GAP, 0))
+    if return_meta:
+        return pair, {"cutout_mode": cutout_mode}
     return pair
 
 
@@ -740,9 +795,11 @@ def health():
     return {
         "ok": True,
         "service": "fayda-render-api",
-        "version": "2.2.1",
+        "version": "2.2.3",
         "model": MODEL_NAME,
         "alpha_matting": ALPHA_MATTING,
+        "post_process_mask": POST_PROCESS_MASK,
+        "force_rembg": FORCE_REMBG,
         "render_card_png": True,
         "ethiopic_font": bool(fonts.get("am_bold") or fonts.get("am_reg")),
     }
@@ -754,14 +811,19 @@ async def api_remove(file: UploadFile = File(...)):
     if not raw:
         raise HTTPException(status_code=400, detail="Empty file")
     try:
-        img = Image.open(io.BytesIO(raw)).convert("RGBA")
-        out = cutout_portrait(img)
-        buf = io.BytesIO()
-        out.save(buf, format="PNG")
-        res = buf.getvalue()
-        del img, out, buf
-        gc.collect()
-        return Response(content=res, media_type="image/png")
+        if not _render_lock.acquire(timeout=15):
+            raise HTTPException(status_code=503, detail="Worker busy, please retry.")
+        try:
+            img = Image.open(io.BytesIO(raw)).convert("RGBA")
+            out, c_mode = cutout_portrait_with_mode(img)
+            buf = io.BytesIO()
+            out.save(buf, format="PNG", compress_level=1)
+            res = buf.getvalue()
+            del img, out, buf
+            gc.collect()
+            return Response(content=res, media_type="image/png", headers={"X-Cutout-Mode": c_mode})
+        finally:
+            _render_lock.release()
     except Exception as exc:
         raise HTTPException(status_code=500, detail=str(exc)) from exc
 
@@ -804,12 +866,25 @@ async def api_render_card_png(
                 if portrait is None or w * h > portrait.size[0] * portrait.size[1]:
                     portrait = im
 
-        pair = render_id_card_pair(fields, portrait, qr_img, template_id=template, mode=mode)
-        target_bytes = int(max(1.0, min(25.0, float(target_mb or 4.0))) * 1024 * 1024)
-        out_bytes = encode_png_exact_target(pair, target_bytes)
-
-        del pair, extracted_imgs
-        gc.collect()
-        return Response(content=out_bytes, media_type="image/png")
+        t0 = time.perf_counter()
+        if not _render_lock.acquire(timeout=15):
+            raise HTTPException(status_code=503, detail="Render worker busy, please retry in a few seconds.")
+        try:
+            pair, meta = render_id_card_pair(fields, portrait, qr_img, template_id=template, mode=mode, return_meta=True)
+            target_bytes = int(max(1.0, min(25.0, float(target_mb or 4.0))) * 1024 * 1024)
+            out_bytes = encode_png_exact_target(pair, target_bytes)
+            render_ms = int((time.perf_counter() - t0) * 1000)
+            del pair, extracted_imgs
+            gc.collect()
+            return Response(
+                content=out_bytes,
+                media_type="image/png",
+                headers={
+                    "X-Render-Ms": str(render_ms),
+                    "X-Cutout-Mode": str(meta.get("cutout_mode", "none")),
+                },
+            )
+        finally:
+            _render_lock.release()
     except Exception as exc:
         raise HTTPException(status_code=500, detail=str(exc)) from exc
