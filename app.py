@@ -25,7 +25,7 @@ MODEL_NAME = os.getenv("REMBG_MODEL", "u2netp").strip() or "u2netp"
 ALPHA_MATTING = os.getenv("ALPHA_MATTING", "0").strip() == "1"
 HERE = Path(__file__).resolve().parent
 
-app = FastAPI(title="Fayda Render API", version="2.2.0")
+app = FastAPI(title="Fayda Render API", version="2.2.1")
 app.add_middleware(
     CORSMiddleware,
     allow_origins=["*"],
@@ -547,6 +547,16 @@ def render_id_card_pair(
     front = front_bg.resize((CW, CH), Image.Resampling.LANCZOS) if front_bg else Image.new("RGBA", (CW, CH), (188, 238, 214, 255))
     back = back_bg.resize((CW, CH), Image.Resampling.LANCZOS) if back_bg else Image.new("RGBA", (CW, CH), (179, 224, 206, 255))
 
+    def _tint_rgba(im_src: Image.Image, target_rgb: Tuple[int, int, int], strength: float = 0.85) -> Image.Image:
+        rgba = im_src.convert("RGBA")
+        _, _, _, a_c = rgba.split()
+        lum = rgba.convert("L")
+        tr, tg, tb = target_rgb
+        nr = lum.point(lambda p: int(min(255, max(0, p * (1.0 - strength) + (tr * (0.65 + 0.35 * p / 255.0)) * strength))))
+        ng = lum.point(lambda p: int(min(255, max(0, p * (1.0 - strength) + (tg * (0.65 + 0.35 * p / 255.0)) * strength))))
+        nb = lum.point(lambda p: int(min(255, max(0, p * (1.0 - strength) + (tb * (0.65 + 0.35 * p / 255.0)) * strength))))
+        return Image.merge("RGBA", (nr, ng, nb, a_c))
+
     if is_tpl2:
         front = ImageEnhance.Brightness(front).enhance(1.03)
         back = ImageEnhance.Contrast(back).enhance(1.04)
@@ -556,7 +566,11 @@ def render_id_card_pair(
         st_sz = int(round(sx(310)))
         st_r = star_im.resize((st_sz, st_sz), Image.Resampling.LANCZOS)
         r_ch, g_ch, b_ch, a_ch = st_r.split()
-        a_ch = a_ch.point(lambda p: int(p * (0.28 if is_tpl2 else 0.20)))
+        if is_tpl2:
+            r_ch = r_ch.point(lambda p: int(min(255, 195 + p * 0.24)))
+            g_ch = g_ch.point(lambda p: int(min(255, 222 + p * 0.13)))
+            b_ch = b_ch.point(lambda p: int(min(255, 212 + p * 0.17)))
+        a_ch = a_ch.point(lambda p: int(p * (0.34 if is_tpl2 else 0.20)))
         st_r = Image.merge("RGBA", (r_ch, g_ch, b_ch, a_ch))
         front.alpha_composite(st_r, (int(round(sx(642))), int(round(sy(158)))))
 
@@ -567,7 +581,8 @@ def render_id_card_pair(
     nid_im = _load_asset("nid_logo.png")
     if nid_im is not None:
         nr = int(round(sx(73)))
-        front.alpha_composite(nid_im.resize((nr, nr), Image.Resampling.LANCZOS), (int(round(sx(774 - 36.5))), int(round(sy(58 - 36.5)))))
+        nid_draw = _tint_rgba(nid_im, (15, 95, 107), strength=0.72) if is_tpl2 else nid_im
+        front.alpha_composite(nid_draw.resize((nr, nr), Image.Resampling.LANCZOS), (int(round(sx(774 - 36.5))), int(round(sy(58 - 36.5)))))
 
     df = ImageDraw.Draw(front)
     db = ImageDraw.Draw(back)
@@ -608,7 +623,8 @@ def render_id_card_pair(
 
     fayda_im = _load_asset("fayda_wordmark.png")
     if fayda_im is not None:
-        fw_im = fayda_im.resize((int(round(sx(156))), int(round(sy(62)))), Image.Resampling.LANCZOS)
+        fw_src = _tint_rgba(fayda_im, (138, 134, 73), strength=0.92) if is_tpl2 else fayda_im
+        fw_im = fw_src.resize((int(round(sx(156))), int(round(sy(62)))), Image.Resampling.LANCZOS)
         front.alpha_composite(fw_im, (int(round(sx(791))), int(round(sy(382)))))
 
     lbl_bold = not is_tpl2
@@ -669,7 +685,7 @@ def render_id_card_pair(
         (fields.get("woreda_am", ""), fields.get("woreda", "")),
     ]
     cur_y = 258.0
-    addr_sz = 27.0
+    addr_sz = 27.5
     for am_v, en_v in addr_pairs:
         if am_v:
             for ln in _wrap_text(db, am_v, int(round(sy(addr_sz))), sx(384), bold=True):
@@ -724,7 +740,7 @@ def health():
     return {
         "ok": True,
         "service": "fayda-render-api",
-        "version": "2.2.0",
+        "version": "2.2.1",
         "model": MODEL_NAME,
         "alpha_matting": ALPHA_MATTING,
         "render_card_png": True,
