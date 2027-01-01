@@ -17,7 +17,12 @@ import struct
 import subprocess
 import threading
 import time
+import urllib.error
+import urllib.request
+import uuid
+import zipfile
 import zlib
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from typing import Dict, List, Optional, Tuple
 
@@ -25,7 +30,7 @@ import numpy as np
 from fastapi import BackgroundTasks, FastAPI, File, Form, HTTPException, UploadFile
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import Response
-from PIL import Image, ImageDraw, ImageEnhance, ImageFont
+from PIL import Image, ImageDraw, ImageEnhance, ImageFont, ImageOps
 
 try:
     from scipy.ndimage import binary_propagation as _scipy_bin_prop
@@ -48,7 +53,7 @@ POST_PROCESS_MASK = os.getenv("POST_PROCESS_MASK", "0").strip() == "1"
 FORCE_REMBG = os.getenv("FORCE_REMBG", "0").strip() == "1"
 HERE = Path(__file__).resolve().parent
 
-app = FastAPI(title="Fayda Render API", version="2.2.9")
+app = FastAPI(title="Fayda Render API", version="2.3.0")
 app.add_middleware(
     CORSMiddleware,
     allow_origins=["*"],
@@ -273,27 +278,21 @@ def get_session():
 
 
 def _is_clean_uniform_bg(img: Image.Image) -> Tuple[bool, Tuple[float, float, float]]:
-    """Robust median+MAD studio/white/plain border detector (resistant to a few hair/shoulder edge pixels)
-    so 0.1 vCPU skips heavy ONNX inference on clean official Fayda portraits."""
+    """Vectorized studio/white/plain border detector so 0.1 vCPU skips heavy ONNX inference."""
     arr = np.asarray(img.convert("RGB"), dtype=np.float32)
     h, w, _ = arr.shape
     if w < 16 or h < 16:
         return False, (255.0, 255.0, 255.0)
     top_row = arr[min(2, h - 1), :: max(1, w // 18)]
-    y_stop = max(1, int(h * 0.35))
+    y_stop = max(1, int(h * 0.48))
     y_step = max(1, h // 18)
     left_col = arr[:y_stop:y_step, min(2, w - 1)]
     right_col = arr[:y_stop:y_step, max(0, w - 3)]
     samples = np.concatenate([top_row, left_col, right_col], axis=0)
-    med_rgb = np.median(samples, axis=0)
-    mad_rgb = np.median(np.abs(samples - med_rgb), axis=0)
-    max_mad = float(mad_rgb.max())
-    inlier_ratio = float((np.abs(samples - med_rgb).sum(axis=1) <= 45.0).mean())
-    mr, mg, mb = float(med_rgb[0]), float(med_rgb[1]), float(med_rgb[2])
-    is_light_or_plain = (
-        (inlier_ratio >= 0.68 and min(mr, mg, mb) >= 180.0 and max_mad <= 12.0)
-        or (inlier_ratio >= 0.78 and max_mad <= 6.0)
-    )
+    mean_rgb = samples.mean(axis=0)
+    max_std = float(samples.std(axis=0).max())
+    mr, mg, mb = float(mean_rgb[0]), float(mean_rgb[1]), float(mean_rgb[2])
+    is_light_or_plain = (min(mr, mg, mb) >= 185.0 and max_std <= 20.0) or (max_std <= 11.0)
     return is_light_or_plain, (mr, mg, mb)
 
 
@@ -1098,12 +1097,14 @@ def health():
     return {
         "ok": True,
         "service": "fayda-render-api",
-        "version": "2.2.9",
+        "version": "2.3.0",
         "model": MODEL_NAME,
         "alpha_matting": ALPHA_MATTING,
         "post_process_mask": POST_PROCESS_MASK,
         "force_rembg": FORCE_REMBG,
         "render_card_png": True,
+        "render_card_pack": True,
+        "pack_outputs": ["color_normal", "normal_grayscale", "a4_mirror_color", "a4_mirror_grayscale"],
         "ethiopic_font": bool(fonts.get("am_bold") or fonts.get("am_reg")),
         "cached_templates": sorted(_base_canvas_cache.keys()),
         "scipy_fast_cutout": _scipy_bin_prop is not None,
@@ -1118,7 +1119,7 @@ async def api_remove(file: UploadFile = File(...), background_tasks: BackgroundT
     if not raw:
         raise HTTPException(status_code=400, detail="Empty file")
     try:
-        if not _render_lock.acquire(timeout=4):
+        if not _render_lock.acquire(timeout=20):
             raise HTTPException(status_code=503, detail="Worker busy, please retry.")
         try:
             img = Image.open(io.BytesIO(raw)).convert("RGBA")
@@ -1498,50 +1499,69 @@ def _ocr_crop_line(crop: Image.Image, whitelist: str = "0123456789/|ABCDEFGHIJKL
 
 
 def _extract_mini_card_ocr_fields(fz_front: Optional[Image.Image], fz_back: Optional[Image.Image]) -> Dict[str, str]:
-    """Read Date of Expiry, Date of Issue (from fzImg0), and FIN (from fzImg1) via targeted crop OCR."""
+    """Read Date of Expiry, Date of Issue (from fzImg0), and FIN (from fzImg1) via parallel targeted crop OCR."""
     found: Dict[str, str] = {}
+    if not shutil.which("tesseract"):
+        return found
+
+    jobs: List[Tuple[str, Image.Image, str]] = []
     if fz_front is not None:
         w, h = fz_front.size
-        # 1. Date of Expiry (e.g. 20/04/2027 | 2034/12/29 -> 2027/04/20 | 2034/Dec/29)
         bx = EFAYDA_MINI_CARD_OCR_BOXES["fzImg0_expiry"]
         exp_crop = fz_front.crop((int(w * bx[0]), int(h * bx[1]), int(w * bx[2]), int(h * bx[3])))
-        exp_txt = _ocr_crop_line(exp_crop, "0123456789/|ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz ")
-        if exp_txt:
-            m_ec_dmy = re.search(r"\b(\d{1,2})/(\d{1,2})/(20\d{2})\b", exp_txt)
-            all_ymd = re.findall(r"\b(20\d{2}/(?:Jan|Feb|Mar|Apr|May|Jun|Jul|Aug|Sep|Oct|Nov|Dec|\d{1,2})/\d{1,2})\b", exp_txt, re.I)
-            all_ymd.sort(key=_extract_year)
-            if m_ec_dmy:
-                found["expiry_date_eth"] = f"{m_ec_dmy.group(3)}/{int(m_ec_dmy.group(2)):02d}/{int(m_ec_dmy.group(1)):02d}"
-            elif len(all_ymd) >= 2:
-                found["expiry_date_eth"] = all_ymd[0]
-            if all_ymd:
-                found["expiry_date"] = _fmt_gc_date(all_ymd[-1])
+        jobs.append(("expiry", exp_crop, "0123456789/|ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz "))
 
-        # 2. Date of Issue vertical right strip rotated -90 deg CW (e.g. 2019/04/22 | 2026/Dec/31)
         bi = EFAYDA_MINI_CARD_OCR_BOXES["fzImg0_issue"]
         iss_crop = fz_front.crop((int(w * bi[0]), int(h * bi[1]), int(w * bi[2]), int(h * bi[3]))).rotate(-90, expand=True)
-        iss_txt = _ocr_crop_line(iss_crop, "0123456789/|ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz ")
-        if iss_txt:
-            all_d = re.findall(r"\b((?:20\d{2})/(?:Jan|Feb|Mar|Apr|May|Jun|Jul|Aug|Sep|Oct|Nov|Dec|\d{1,2})/\d{1,2}|\d{1,2}/\d{1,2}/20\d{2})\b", iss_txt, re.I)
-            if len(all_d) >= 2:
-                all_d.sort(key=_extract_year)
-                found["date_of_issue_eth"] = all_d[0]
-                found["date_of_issue"] = _fmt_gc_date(all_d[-1])
-            elif len(all_d) == 1:
-                found["date_of_issue"] = _fmt_gc_date(all_d[0])
+        jobs.append(("issue", iss_crop, "0123456789/|ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz "))
 
     if fz_back is not None:
         w, h = fz_back.size
-        # 3. FIN right of divider line (e.g. FIN 3542 7804 6152 -> 3542-7804-6152)
         bf = EFAYDA_MINI_CARD_OCR_BOXES["fzImg1_fin"]
         fin_crop = fz_back.crop((int(w * bf[0]), int(h * bf[1]), int(w * bf[2]), int(h * bf[3])))
-        fin_txt = _ocr_crop_line(fin_crop, "0123456789FIN -")
-        if fin_txt:
-            digits = re.sub(r"\D", "", fin_txt)
-            if len(digits) >= 12:
-                d12 = digits[-12:]
-                if d12 not in _DEMO_FINS:
-                    found["id_number"] = f"{d12[:4]}-{d12[4:8]}-{d12[8:12]}"
+        jobs.append(("fin", fin_crop, "0123456789FIN -"))
+
+    if not jobs:
+        return found
+
+    results: Dict[str, str] = {}
+    with ThreadPoolExecutor(max_workers=min(3, len(jobs))) as pool:
+        futs = [(key, pool.submit(_ocr_crop_line, crop, wl)) for key, crop, wl in jobs]
+        for key, fut in futs:
+            try:
+                results[key] = fut.result(timeout=5) or ""
+            except Exception:
+                results[key] = ""
+
+    exp_txt = results.get("expiry", "")
+    if exp_txt:
+        m_ec_dmy = re.search(r"\b(\d{1,2})/(\d{1,2})/(20\d{2})\b", exp_txt)
+        all_ymd = re.findall(r"\b(20\d{2}/(?:Jan|Feb|Mar|Apr|May|Jun|Jul|Aug|Sep|Oct|Nov|Dec|\d{1,2})/\d{1,2})\b", exp_txt, re.I)
+        all_ymd.sort(key=_extract_year)
+        if m_ec_dmy:
+            found["expiry_date_eth"] = f"{m_ec_dmy.group(3)}/{int(m_ec_dmy.group(2)):02d}/{int(m_ec_dmy.group(1)):02d}"
+        elif len(all_ymd) >= 2:
+            found["expiry_date_eth"] = all_ymd[0]
+        if all_ymd:
+            found["expiry_date"] = _fmt_gc_date(all_ymd[-1])
+
+    iss_txt = results.get("issue", "")
+    if iss_txt:
+        all_d = re.findall(r"\b((?:20\d{2})/(?:Jan|Feb|Mar|Apr|May|Jun|Jul|Aug|Sep|Oct|Nov|Dec|\d{1,2})/\d{1,2}|\d{1,2}/\d{1,2}/20\d{2})\b", iss_txt, re.I)
+        if len(all_d) >= 2:
+            all_d.sort(key=_extract_year)
+            found["date_of_issue_eth"] = all_d[0]
+            found["date_of_issue"] = _fmt_gc_date(all_d[-1])
+        elif len(all_d) == 1:
+            found["date_of_issue"] = _fmt_gc_date(all_d[0])
+
+    fin_txt = results.get("fin", "")
+    if fin_txt:
+        digits = re.sub(r"\D", "", fin_txt)
+        if len(digits) >= 12:
+            d12 = digits[-12:]
+            if d12 not in _DEMO_FINS:
+                found["id_number"] = f"{d12[:4]}-{d12[4:8]}-{d12[8:12]}"
 
     return found
 
@@ -1928,6 +1948,7 @@ async def api_render_card_png(
     file: UploadFile = File(...),
     template: str = Form("1"),
     mode: str = Form("color"),
+    layout: str = Form("normal"),
     target_mb: float = Form(4.0),
     card_json_override: Optional[str] = Form(None),
     background_tasks: BackgroundTasks = None,
@@ -1944,7 +1965,7 @@ async def api_render_card_png(
         qr_img = assets.get("qr")
 
         if sheet_img is not None and not card_json_override:
-            if not _render_lock.acquire(timeout=4):
+            if not _render_lock.acquire(timeout=20):
                 raise HTTPException(status_code=503, detail="Render worker busy, please retry.")
             try:
                 target_bytes = int(max(1.0, min(25.0, float(target_mb or 4.0))) * 1024 * 1024)
@@ -1988,12 +2009,16 @@ async def api_render_card_png(
         missing = card_json["validation"]["missing_fields"]  # type: ignore[index]
         populated_count = sum(1 for v in vals.values() if str(v or "").strip())
 
-        if not _render_lock.acquire(timeout=4):
+        if not _render_lock.acquire(timeout=20):
             raise HTTPException(status_code=503, detail="Render worker busy, please retry.")
         try:
-            pair, meta = render_id_card_from_json(card_json, portrait, qr_img, template_id=template, mode=mode, return_meta=True)
-            target_bytes = int(max(1.0, min(25.0, float(target_mb or 4.0))) * 1024 * 1024)
-            out_bytes = encode_png_exact_target(pair, target_bytes)
+            norm_mode = "bw" if str(mode).strip().lower() in ("bw", "grayscale", "gray") else "color"
+            if str(layout).strip().lower() in ("a4_mirrored", "a4_mirror", "a4"):
+                f_col, f_bw, b_rgb, meta = render_front_variants_and_back_from_json(card_json, portrait, qr_img, template_id=template)
+                pair = build_a4_mirrored_sheet(f_bw if norm_mode == "bw" else f_col, b_rgb)
+            else:
+                pair, meta = render_id_card_from_json(card_json, portrait, qr_img, template_id=template, mode=norm_mode, return_meta=True)
+            out_bytes = _encode_png_fast(pair, target_mb=float(target_mb or 0.0))
             total_ms = int((time.perf_counter() - t_req0) * 1000)
             del pair, extracted_imgs
             if background_tasks is not None:
@@ -2071,7 +2096,7 @@ async def api_render_card_json(
     missing = validated["validation"]["missing_fields"]  # type: ignore[index]
     populated_count = sum(1 for v in validated["values"].values() if str(v or "").strip())  # type: ignore[union-attr]
 
-    if not _render_lock.acquire(timeout=4):
+    if not _render_lock.acquire(timeout=20):
         raise HTTPException(status_code=503, detail="Render worker busy, please retry.")
     try:
         pair, meta = render_id_card_from_json(validated, portrait, qr_img, template_id=template, mode=mode, return_meta=True)
@@ -2095,3 +2120,440 @@ async def api_render_card_json(
         )
     finally:
         _render_lock.release()
+
+
+# ---------------------------------------------------------------------------
+# Single-Pass 4-Output Renderer & Direct Telegram Delivery (v2.3.0)
+#   1) color_normal         — Color Normal (side-by-side Front + Back)
+#   2) normal_grayscale     — Normal Grayscale (side-by-side, portrait grayscale)
+#   3) a4_mirror_color      — A4 Mirrored Color (300 DPI 2480x3508 PVC sheet)
+#   4) a4_mirror_grayscale  — Grayscale A4 Mirrored (300 DPI 2480x3508 PVC sheet)
+# ---------------------------------------------------------------------------
+def _safe_file_stem(raw_name: str, fallback: str = "Fayda") -> str:
+    s = re.sub(r"\.(?:pdf|png|jpe?g|zip)$", "", str(raw_name or "").strip(), flags=re.I)
+    s = re.sub(r"[^A-Za-z0-9_\- ]+", " ", s)
+    s = re.sub(r"\s+", "_", s).strip("_")
+    return (s[:72] or fallback)
+
+
+def _encode_png_fast(im: Image.Image, target_mb: float = 0.0) -> bytes:
+    """Encode crisp lossless RGB PNG fast (compress_level=1); pad only when target_mb > 0."""
+    if target_mb and target_mb > 0:
+        target_bytes = int(max(1.0, min(25.0, float(target_mb))) * 1024 * 1024)
+        return encode_png_exact_target(im, target_bytes)
+    buf = io.BytesIO()
+    im.save(buf, format="PNG", compress_level=1)
+    return buf.getvalue()
+
+
+def build_a4_mirrored_sheet(front_rgb: Image.Image, back_rgb: Image.Image) -> Image.Image:
+    """Build 300 DPI A4 Mirrored PVC heat-transfer sheet (2480x3508):
+    Row 1 = Mirrored BACK on Left, Mirrored FRONT on Right + subtle PVC corner marks."""
+    A4W, A4H = 2480, 3508
+    cw, ch = front_rgb.size
+    sheet = Image.new("RGB", (A4W, A4H), (255, 255, 255))
+    pad_x, pad_top, pad_bot, col_gap = 120, 0, 110, 110
+    max_card_w = (A4W - pad_x * 2 - col_gap) // 2
+    avail_h = A4H - pad_top - pad_bot
+    slot_step = avail_h // 5
+    draw_h = min(int(round(max_card_w * (ch / max(1.0, float(cw))))), slot_step - 18)
+    draw_w = int(round(draw_h * (cw / max(1.0, float(ch)))))
+    total_row_w = draw_w * 2 + col_gap
+    start_x = (A4W - total_row_w) // 2
+    left_x = start_x
+    right_x = start_x + draw_w + col_gap
+    ry = 0
+
+    d = ImageDraw.Draw(sheet)
+    tick = 7
+    mark = (203, 213, 225)
+    for bx in (left_x, right_x):
+        d.line([(bx - 3, ry + tick), (bx - 3, ry), (bx + tick, ry)], fill=mark, width=1)
+        d.line([(bx + draw_w - tick, ry), (bx + draw_w + 3, ry), (bx + draw_w + 3, ry + tick)], fill=mark, width=1)
+        d.line([(bx - 3, ry + draw_h - tick), (bx - 3, ry + draw_h + 2), (bx + tick, ry + draw_h + 2)], fill=mark, width=1)
+        d.line([(bx + draw_w - tick, ry + draw_h + 2), (bx + draw_w + 3, ry + draw_h + 2), (bx + draw_w + 3, ry + draw_h - tick)], fill=mark, width=1)
+
+    back_m = ImageOps.mirror(back_rgb).resize((draw_w, draw_h), Image.Resampling.BILINEAR)
+    front_m = ImageOps.mirror(front_rgb).resize((draw_w, draw_h), Image.Resampling.BILINEAR)
+    sheet.paste(back_m, (left_x, ry))
+    sheet.paste(front_m, (right_x, ry))
+    return sheet
+
+
+def _apply_portrait_grayscale_on_front(front_rgb: Image.Image) -> Image.Image:
+    """Apply portrait-zone grayscale fallback on an already-rendered front card (matches web B&W profile)."""
+    out = front_rgb.copy()
+    fw, fh = out.size
+    for rx, ry, rw, rh in ((58, 120, 316, 456), (822, 454, 98, 122)):
+        x0 = max(0, int(round((rx / 1024.0) * fw)))
+        y0 = max(0, int(round((ry / 644.0) * fh)))
+        x1 = min(fw, int(round(((rx + rw) / 1024.0) * fw)))
+        y1 = min(fh, int(round(((ry + rh) / 644.0) * fh)))
+        if x1 > x0 and y1 > y0:
+            crop_g = out.crop((x0, y0, x1, y1)).convert("L").convert("RGB")
+            out.paste(crop_g, (x0, y0))
+    return out
+
+
+def render_front_variants_and_back_from_json(
+    card_json: Dict[str, object],
+    portrait: Optional[Image.Image],
+    qr_img: Optional[Image.Image],
+    template_id: str = "1",
+) -> Tuple[Image.Image, Image.Image, Image.Image, Dict[str, object]]:
+    """Single-pass renderer: cuts out portrait ONCE and draws back ONCE; returns (front_color, front_gray, back_rgb, meta)."""
+    validated = validate_card_json_for_render(card_json)
+    fields: Dict[str, str] = validated["values"]  # type: ignore[assignment]
+    lbls: Dict[str, Dict[str, str]] = validated["labels"]  # type: ignore[assignment]
+
+    S = CARD_SCALE
+    CW, CH = int(round(1024 * S)), int(round(644 * S))
+    sx = lambda v: v * S
+    sy = lambda v: v * S
+
+    is_tpl2 = str(template_id).strip() == "2"
+    INK = (11, 15, 20, 255)
+    INK_RGB = (11, 15, 20)
+    OLIVE = (142, 159, 110, 255) if is_tpl2 else (91, 88, 34, 255)
+    OLIVE_RGB = OLIVE[:3]
+    lbl_bold = not is_tpl2
+
+    front_base, back_base = _get_baked_base_canvases(template_id)
+    front_shell = front_base.copy()
+    back = back_base.copy()
+    df = ImageDraw.Draw(front_shell)
+    db = ImageDraw.Draw(back)
+
+    # Vertical Date of Issue strip
+    iss_entry = lbls.get("date_of_issue") if isinstance(lbls, dict) else None
+    iss_am_lbl = str((iss_entry or {}).get("am") or "የተሰጠበት ቀን").rstrip(":") + ":"
+    iss_en_lbl = str((iss_entry or {}).get("en") or "Date of issue").rstrip(":") + ":"
+    if fields.get("date_of_issue_eth") or fields.get("date_of_issue"):
+        v_strip = Image.new("RGBA", (int(round(sy(560))), int(round(sx(48)))), (0, 0, 0, 0))
+        dv = ImageDraw.Draw(v_strip)
+        draw_text_fit(dv, iss_am_lbl, 4, int(round(sx(34))), sy(17.5), OLIVE, bold=True)
+        draw_text_fit(dv, fields.get("date_of_issue_eth", ""), sx(126), int(round(sx(34))), sy(17.5), INK, bold=True)
+        draw_text_fit(dv, iss_en_lbl, sx(280), int(round(sx(34))), sy(17.5), OLIVE, bold=True)
+        draw_text_fit(dv, fields.get("date_of_issue", ""), sx(426), int(round(sx(34))), sy(17.5), INK, bold=True)
+        v_rot = v_strip.rotate(90, expand=True)
+        front_shell.alpha_composite(v_rot, (int(round(sx(5))), int(round(sy(22)))))
+
+    # Front text + FAN barcode drawn ONCE onto shared front_shell
+    draw_text_fit(df, _fmt_lbl(lbls, "full_name", "ሙሉ ስም", "Full Name"), sx(398), sy(152), sy(20), OLIVE, bold=lbl_bold, max_w=sx(520))
+    draw_text_fit(df, fields.get("full_name_am", ""), sx(398), sy(187), sy(25), INK, bold=True, max_w=sx(520))
+    draw_text_fit(df, fields.get("full_name_en", ""), sx(398), sy(222), sy(26), INK, bold=True, max_w=sx(520))
+
+    draw_text_fit(df, _fmt_lbl(lbls, "date_of_birth", "የትውልድ ቀን", "Date of Birth"), sx(398), sy(258), sy(20), OLIVE, bold=lbl_bold, max_w=sx(420))
+    dob_txt = " | ".join([x for x in [fields.get("date_of_birth_eth", ""), fields.get("date_of_birth", "")] if x])
+    draw_text_fit(df, dob_txt, sx(398), sy(293), sy(25.5), INK, bold=True, max_w=sx(420))
+
+    draw_text_fit(df, _fmt_lbl(lbls, "sex", "ጾታ", "Sex"), sx(398), sy(326), sy(20), OLIVE, bold=lbl_bold, max_w=sx(320))
+    sex_txt = " | ".join([x for x in [fields.get("sex_am", ""), fields.get("sex", "")] if x])
+    draw_text_fit(df, sex_txt, sx(398), sy(359), sy(26), INK, bold=True, max_w=sx(320))
+
+    draw_text_fit(df, _fmt_lbl(lbls, "date_of_expiry", "የሚያበቃበት ቀን", "Date of Expiry"), sx(398), sy(397), sy(20), OLIVE, bold=lbl_bold, max_w=sx(420))
+    exp_txt = " | ".join([x for x in [fields.get("expiry_date_eth", ""), fields.get("expiry_date", "")] if x])
+    draw_text_fit(df, exp_txt, sx(398), sy(430), sy(25.5), INK, bold=True, max_w=sx(420))
+
+    fan_lbl_entry = lbls.get("fan_number") if isinstance(lbls, dict) else None
+    fan_am_parts = str((fan_lbl_entry or {}).get("am") or "ካርድ ቁጥር").split()
+    draw_text_fit(df, fan_am_parts[0] if len(fan_am_parts) >= 1 else "ካርድ", sx(397), sy(501), sy(21), OLIVE, bold=True, max_w=sx(46))
+    draw_text_fit(df, fan_am_parts[1] if len(fan_am_parts) >= 2 else "ቁጥር", sx(397), sy(529), sy(21), OLIVE, bold=True, max_w=sx(46))
+    draw_text_fit(df, str((fan_lbl_entry or {}).get("en") or "FAN"), sx(397), sy(557), sy(21), OLIVE, bold=True, max_w=sx(46))
+
+    fan_raw = re.sub(r"\D", "", fields.get("fan_number", "")) or "0000000000000000"
+    fan_disp = " ".join(fan_raw[i : i + 4] for i in range(0, len(fan_raw), 4))
+    draw_text_fit(df, fan_disp, sx(450 + 134.5), sy(494), sy(21), INK, bold=True, align="center", max_w=sx(248))
+    draw_code128b(df, fan_raw, int(round(sx(462))), int(round(sy(504))), int(round(sx(246))), int(round(sy(62))), fill=INK)
+
+    # Portrait cutout ONCE -> paste color onto front_col and grayscale onto front_gray
+    front_col = front_shell.copy()
+    front_gray = front_shell
+    cutout_mode = "none"
+    t_cut0 = time.perf_counter()
+    if portrait is not None:
+        p_cut, cutout_mode = cutout_portrait_with_mode(portrait)
+        alpha = p_cut.split()[-1]
+        p_bw = p_cut.convert("L").convert("RGBA")
+        p_bw.putalpha(alpha)
+
+        def paste_contain(dst: Image.Image, src: Image.Image, bx: int, by: int, bw: int, bh: int):
+            sw, sh = src.size
+            sc = min(bw / max(1, sw), bh / max(1, sh))
+            nw, nh = max(1, int(round(sw * sc))), max(1, int(round(sh * sc)))
+            rs = src.resize((nw, nh), Image.Resampling.BILINEAR)
+            ox = bx + (bw - nw) // 2
+            oy = by + (bh - nh)
+            dst.alpha_composite(rs, (ox, oy))
+
+        for dst_im, src_p in ((front_col, p_cut), (front_gray, p_bw)):
+            paste_contain(dst_im, src_p, int(round(sx(58))), int(round(sy(120))), int(round(sx(316))), int(round(sy(456))))
+            paste_contain(dst_im, src_p, int(round(sx(822))), int(round(sy(454))), int(round(sx(98))), int(round(sy(122))))
+    cutout_ms = int((time.perf_counter() - t_cut0) * 1000)
+
+    # BACK card drawn ONCE
+    draw_text_fit(db, _fmt_lbl(lbls, "phone_number", "ስልክ", "Phone Number"), sx(55), sy(66), sy(21), OLIVE_RGB, bold=lbl_bold, max_w=sx(384))
+    draw_text_fit(db, fields.get("phone_number", ""), sx(55), sy(100), sy(29), INK_RGB, bold=True, max_w=sx(384))
+
+    nat_entry = lbls.get("nationality") if isinstance(lbls, dict) else None
+    nat_sub_am = str((nat_entry or {}).get("sub_am") or "በተገለጸው መሰረት").strip()
+    nat_sub_en = str((nat_entry or {}).get("sub_en") or "Self Declared").strip()
+    draw_text_fit(db, _fmt_lbl(lbls, "nationality", "ዜግነት", "Nationality"), sx(55), sy(134), sy(21), OLIVE_RGB, bold=lbl_bold, max_w=sx(384))
+    draw_text_fit(db, f"({nat_sub_am} | {nat_sub_en})", sx(55), sy(155), sy(15.5), OLIVE_RGB, bold=lbl_bold, max_w=sx(384))
+    nat_txt = f"{fields.get('nationality_am', 'ኢትዮጵያዊ')} | {fields.get('nationality', 'Ethiopian')}"
+    draw_text_fit(db, nat_txt, sx(55), sy(187), sy(27), INK_RGB, bold=True, max_w=sx(384))
+
+    qx, qy, qw, qh = int(round(sx(467))), int(round(sy(48))), int(round(sx(477))), int(round(sy(476)))
+    if qr_img is not None:
+        back.paste(qr_img.convert("RGB").resize((qw, qh), Image.Resampling.NEAREST), (qx, qy))
+    else:
+        try:
+            import qrcode
+            qr = qrcode.QRCode(border=1)
+            qr.add_data(fields.get("id_number") or fan_raw)
+            qr.make(fit=True)
+            qim = qr.make_image(fill_color="black", back_color="white").convert("RGB").resize((qw, qh), Image.Resampling.NEAREST)
+            back.paste(qim, (qx, qy))
+        except Exception:
+            pass
+
+    draw_text_fit(db, _fmt_lbl(lbls, "address", "አድራሻ", "Address"), sx(55), sy(224), sy(21), OLIVE_RGB, bold=lbl_bold, max_w=sx(384))
+    addr_pairs = [
+        (fields.get("region_am", ""), fields.get("region", "")),
+        (fields.get("zone_am", ""), fields.get("zone", "")),
+        (fields.get("woreda_am", ""), fields.get("woreda", "")),
+    ]
+    cur_y = 258.0
+    addr_sz = 27.5
+    for am_v, en_v in addr_pairs:
+        if am_v:
+            for ln in _wrap_text(db, am_v, int(round(sy(addr_sz))), sx(384), bold=True):
+                if cur_y <= 492:
+                    draw_text_fit(db, ln, sx(55), sy(cur_y), sy(addr_sz), INK_RGB, bold=True, max_w=sx(384))
+                cur_y += 28.0
+        if en_v:
+            for ln in _wrap_text(db, en_v, int(round(sy(addr_sz))), sx(384), bold=True):
+                if cur_y <= 492:
+                    draw_text_fit(db, ln, sx(55), sy(cur_y), sy(addr_sz), INK_RGB, bold=True, max_w=sx(384))
+                cur_y += 30.0
+        if am_v or en_v:
+            cur_y += 14.0
+
+    fin_entry = lbls.get("fin_number") if isinstance(lbls, dict) else None
+    fin_am_full = str((fin_entry or {}).get("am") or "ፋይዳ ልዩ ቁጥር").strip()
+    fin_am_top = fin_am_full.split()[0] if fin_am_full else "ፋይዳ"
+    fin_am_bot = " ".join(fin_am_full.split()[1:]) if len(fin_am_full.split()) > 1 else "ልዩ ቁጥር"
+    fin_en_lbl = str((fin_entry or {}).get("en") or "FIN").strip()
+    draw_text_fit(db, fin_am_top, sx(82), sy(524), sy(10), INK_RGB, bold=True, align="center", max_w=sx(48))
+    draw_text_fit(db, fin_am_bot, sx(82), sy(537), sy(10), INK_RGB, bold=True, align="center", max_w=sx(48))
+    fin_digits = re.sub(r"\D", "", fields.get("id_number", ""))
+    fin_disp = f"{fin_digits[:4]}-{fin_digits[4:8]}-{fin_digits[8:12]}" if len(fin_digits) == 12 else fields.get("id_number", "")
+    draw_text_fit(db, f"{fin_en_lbl} {fin_disp}".strip(), sx(118), sy(536), sy(22), INK_RGB, bold=True, max_w=sx(218))
+
+    sn_entry = lbls.get("serial_number") if isinstance(lbls, dict) else None
+    sn_en_lbl = str((sn_entry or {}).get("en") or "SN").strip()
+    draw_text_fit(db, f"{sn_en_lbl} :", sx(778), sy(588), sy(17), OLIVE_RGB, bold=True, max_w=sx(42))
+    sn_val = fields.get("serial_number") or _make_sn(fan_raw)
+    draw_text_fit(db, sn_val, sx(816), sy(589), sy(22), INK_RGB, bold=True, max_w=sx(140))
+
+    return front_col.convert("RGB"), front_gray.convert("RGB"), back, {
+        "cutout_mode": cutout_mode,
+        "cutout_ms": cutout_ms,
+        "name": fields.get("full_name_en") or fields.get("full_name_am") or "",
+        "fcn": fields.get("fan_number") or "",
+        "missing_fields": validated["validation"]["missing_fields"],  # type: ignore[index]
+    }
+
+
+def _compose_side_by_side(front_rgb: Image.Image, back_rgb: Image.Image) -> Image.Image:
+    cw, ch = front_rgb.size
+    gap = int(round(64 * CARD_SCALE))
+    pair = Image.new("RGB", (cw * 2 + gap, ch), (255, 255, 255))
+    pair.paste(front_rgb, (0, 0))
+    pair.paste(back_rgb, (cw + gap, 0))
+    return pair
+
+
+def _send_png_to_telegram(bot_token: str, chat_id: str, filename: str, png_bytes: bytes, caption: str) -> Dict[str, object]:
+    """Upload one PNG directly to Telegram Bot API sendDocument using pure stdlib (zero extra deps)."""
+    boundary = f"----FaydaPack{uuid.uuid4().hex}"
+    parts: List[bytes] = []
+
+    def _add_field(k: str, v: str):
+        parts.append(f"--{boundary}\r\nContent-Disposition: form-data; name=\"{k}\"\r\n\r\n{v}\r\n".encode("utf-8"))
+
+    _add_field("chat_id", str(chat_id))
+    if caption:
+        _add_field("caption", caption[:1024])
+    safe_fn = filename.replace('"', "").replace("\r", "").replace("\n", "")
+    parts.append(
+        f"--{boundary}\r\nContent-Disposition: form-data; name=\"document\"; filename=\"{safe_fn}\"\r\n"
+        f"Content-Type: image/png\r\n\r\n".encode("utf-8")
+    )
+    parts.append(png_bytes)
+    parts.append(f"\r\n--{boundary}--\r\n".encode("utf-8"))
+    body = b"".join(parts)
+
+    url = f"https://api.telegram.org/bot{bot_token}/sendDocument"
+    req = urllib.request.Request(
+        url,
+        data=body,
+        headers={
+            "Content-Type": f"multipart/form-data; boundary={boundary}",
+            "Content-Length": str(len(body)),
+        },
+        method="POST",
+    )
+    try:
+        with urllib.request.urlopen(req, timeout=28) as resp:
+            j = json.loads(resp.read().decode("utf-8", errors="replace"))
+            if j and j.get("ok"):
+                fid = str(((j.get("result") or {}).get("document") or {}).get("file_id") or "")
+                return {"ok": True, "file_id": fid}
+            return {"ok": False, "error": str((j or {}).get("description") or "Telegram sendDocument failed")}
+    except urllib.error.HTTPError as he:
+        err_body = he.read().decode("utf-8", errors="replace")[:160]
+        return {"ok": False, "error": f"Telegram HTTP {he.code}: {err_body}"}
+    except Exception as exc:
+        return {"ok": False, "error": str(exc)}
+
+
+@app.post("/api/render-card-pack")
+async def api_render_card_pack(
+    file: UploadFile = File(...),
+    template: str = Form("1"),
+    target_mb: float = Form(0.0),
+    base_name: str = Form(""),
+    tg_bot_token: str = Form(""),
+    tg_chat_id: str = Form(""),
+    caption_prefix: str = Form(""),
+    background_tasks: BackgroundTasks = None,
+):
+    """Single-pass 4-output generator:
+       1. Color Normal            (side-by-side Front + Back)
+       2. Normal Grayscale        (side-by-side, portrait grayscale)
+       3. A4 Mirrored Color       (300 DPI A4 PVC heat-transfer sheet)
+       4. Grayscale A4 Mirrored   (300 DPI A4 PVC heat-transfer sheet, portrait grayscale)
+
+    - If tg_bot_token + tg_chat_id are provided, streams all 4 PNGs directly to Telegram and returns JSON summary.
+    - Otherwise returns a fast ZIP_STORED archive containing all 4 PNGs.
+    """
+    t_req0 = time.perf_counter()
+    raw = await file.read()
+    if not raw or not raw.startswith(b"%PDF"):
+        raise HTTPException(status_code=400, detail="Valid Fayda PDF file required")
+
+    try:
+        assets = extract_pdf_assets_from_bytes(raw)
+        sheet_img = assets.get("sheet")
+        portrait = assets.get("portrait")
+        qr_img = assets.get("qr")
+
+        if not _render_lock.acquire(timeout=20):
+            raise HTTPException(status_code=503, detail="Render worker busy, please retry.")
+        try:
+            if sheet_img is not None:
+                rgb = sheet_img.convert("RGB")  # type: ignore[union-attr]
+                w, h = rgb.size
+                gap_est = int(round(w * 0.018))
+                half_w = max(1, (w - gap_est) // 2)
+                S = CARD_SCALE
+                CW, CH = int(round(1024 * S)), int(round(644 * S))
+                front_col = rgb.crop((0, 0, half_w, h)).resize((CW, CH), Image.Resampling.LANCZOS)
+                back_rgb = rgb.crop((min(w - 1, w - half_w), 0, w, h)).resize((CW, CH), Image.Resampling.LANCZOS)
+                if str(template).strip() == "2":
+                    front_col = ImageEnhance.Brightness(front_col).enhance(1.03)
+                    back_rgb = ImageEnhance.Contrast(back_rgb).enhance(1.04)
+                front_gray = _apply_portrait_grayscale_on_front(front_col)
+                meta = {"cutout_mode": "card-sheet-passthrough", "cutout_ms": 0, "name": base_name or "", "fcn": "", "missing_fields": []}
+            else:
+                card_json = extract_fayda_json_from_bytes(raw, template_id=template, mode="color", assets=assets)
+                front_col, front_gray, back_rgb, meta = render_front_variants_and_back_from_json(
+                    card_json,
+                    portrait,  # type: ignore[arg-type]
+                    qr_img,    # type: ignore[arg-type]
+                    template_id=template,
+                )
+
+            disp_name = str(meta.get("name") or base_name or getattr(file, "filename", "") or "Fayda").strip()
+            disp_name = re.sub(r"\.(?:pdf|png|jpe?g)$", "", disp_name, flags=re.I).strip() or "Fayda"
+            stem = _safe_file_stem(disp_name, "Fayda")
+
+            variants = [
+                ("color_normal", "🎨 Color Normal", f"color_normal_{stem}.png", lambda: _compose_side_by_side(front_col, back_rgb)),
+                ("normal_grayscale", "◑ Normal Grayscale", f"normal_grayscale_{stem}.png", lambda: _compose_side_by_side(front_gray, back_rgb)),
+                ("a4_mirror_color", "🖨 A4 Mirrored Color", f"a4_mirrored_color_{stem}.png", lambda: build_a4_mirrored_sheet(front_col, back_rgb)),
+                ("a4_mirror_grayscale", "🖨 Grayscale A4 Mirrored", f"grayscale_a4_mirrored_{stem}.png", lambda: build_a4_mirrored_sheet(front_gray, back_rgb)),
+            ]
+
+            t_render_done = time.perf_counter()
+            direct_tg = bool(tg_bot_token.strip() and tg_chat_id.strip())
+
+            if direct_tg:
+                sent_files: List[Dict[str, object]] = []
+                t_up0 = time.perf_counter()
+                pfx = f"{caption_prefix.strip()} · " if caption_prefix.strip() else ""
+                for key, label, fname, builder in variants:
+                    im_v = builder()
+                    png_b = _encode_png_fast(im_v, target_mb=float(target_mb or 0.0))
+                    del im_v
+                    cap = f"{label} · {pfx}{disp_name}"
+                    res_tg = _send_png_to_telegram(tg_bot_token.strip(), tg_chat_id.strip(), fname, png_b, cap)
+                    if not res_tg.get("ok"):
+                        raise HTTPException(status_code=502, detail=f"Telegram send failed on {key}: {res_tg.get('error')}")
+                    sent_files.append({
+                        "key": key,
+                        "label": label,
+                        "filename": fname,
+                        "file_id": res_tg.get("file_id", ""),
+                        "size_bytes": len(png_b),
+                    })
+                    del png_b
+
+                upload_ms = int((time.perf_counter() - t_up0) * 1000)
+                total_ms = int((time.perf_counter() - t_req0) * 1000)
+                del front_col, front_gray, back_rgb
+                if background_tasks is not None:
+                    background_tasks.add_task(gc.collect)
+                return {
+                    "ok": True,
+                    "version": "2.3.0",
+                    "name": disp_name,
+                    "fcn": str(meta.get("fcn") or ""),
+                    "cutout_mode": str(meta.get("cutout_mode") or "none"),
+                    "render_ms": int((t_render_done - t_req0) * 1000),
+                    "upload_ms": upload_ms,
+                    "total_ms": total_ms,
+                    "missing_fields": meta.get("missing_fields") or [],
+                    "files": sent_files,
+                }
+
+            # Non-Telegram caller: pack all 4 PNGs into a fast zero-compression ZIP_STORED archive
+            zbuf = io.BytesIO()
+            with zipfile.ZipFile(zbuf, "w", compression=zipfile.ZIP_STORED) as zf_out:
+                for _key, _label, fname, builder in variants:
+                    im_v = builder()
+                    png_b = _encode_png_fast(im_v, target_mb=float(target_mb or 0.0))
+                    del im_v
+                    zf_out.writestr(fname, png_b)
+                    del png_b
+            del front_col, front_gray, back_rgb
+            total_ms = int((time.perf_counter() - t_req0) * 1000)
+            if background_tasks is not None:
+                background_tasks.add_task(gc.collect)
+            return Response(
+                content=zbuf.getvalue(),
+                media_type="application/zip",
+                headers={
+                    "Content-Disposition": f'attachment; filename="{stem}_4pack.zip"',
+                    "X-Render-Ms": str(total_ms),
+                    "X-Cutout-Mode": str(meta.get("cutout_mode") or "none"),
+                    "X-Pack-Outputs": "color_normal,normal_grayscale,a4_mirror_color,a4_mirror_grayscale",
+                },
+            )
+        finally:
+            _render_lock.release()
+    except HTTPException:
+        raise
+    except Exception as exc:
+        raise HTTPException(status_code=500, detail=str(exc)) from exc

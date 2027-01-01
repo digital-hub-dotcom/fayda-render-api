@@ -1,19 +1,16 @@
-# Fayda Render API (`fayda-render-api` v2.2.9)
+# Fayda Render API (`fayda-render-api` v2.3.0)
 
-Docker-ready FastAPI service for **FaydaPass** portrait cutout (`/api/remove`), JSON-first card extraction (`/api/extract-card-json`), and ID card PNG rendering (`/api/render-card-png` & `/api/render-card-json`), tuned for sub-10s warm renders on Render Free Tier (512 MB RAM).
-
-## What's New in v2.2.9
-- Official eFayda A4 PDF extractor (`pdfplumber` with character filter `size >= 3.0 pt`) that strips all `FAYDA_LOCK_V1` 1 pt anti-scraping decoy characters (`Abebe Kebede Tesfaye`, `0000111122223333`, `0911223344`, `Addis Ababa`, `Bole`) and reads exact A4 demographic boxes without `pypdf` CMap crashes
-- Direct `/Resources /XObject` image decoding (`/Im1` portrait, `/Im2` QR, `/fzImg0` front mini-card, `/fzImg1` back mini-card) avoiding `SMask` errors and never pasting composite mini-cards as portraits
-- Targeted Tesseract OCR (`tesseract-ocr` + `tesseract-ocr-eng` installed in `Dockerfile`) on 3 isolated white-padded crops:
-  - `fzImg0` Expiry `(0.115, 0.768, 0.560, 0.804)`
-  - `fzImg0` Issue Date `(0.875, 0.175, 0.938, 0.505)` rotated `-90 deg` (CW)
-  - `fzImg1` FIN `(0.580, 0.648, 0.925, 0.688)`
-- Zero tofu-box ASCII-in-Ethiopic leaks, pre-baked Template #1 & #2 canvases, exact `1024x644` coordinate contract, full `fayda-card-json-v1` schema, and exact 4 MB PNG output
+Docker-ready FastAPI service for **FaydaPass** portrait cutout (`/api/remove`), JSON-first card extraction (`/api/extract-card-json`), single PNG rendering (`/api/render-card-png`), and single-pass **4-Output Pack rendering with direct Telegram delivery** (`/api/render-card-pack`).
 
 ## Endpoints
-- `GET /health` -> `"version": "2.2.9"`, `"pdfplumber_enabled": true`, `"tesseract_enabled": true`, `"cached_templates": ["1", "2"]`
-- `POST /api/extract-card-json` -> validated `fayda-card-json-v1` JSON
-- `POST /api/render-card-png` -> 4 MB HD side-by-side PNG (`X-Render-Ms`, `X-Cutout-Mode`, `X-Card-Json-Missing`)
-- `POST /api/render-card-json` -> render PNG directly from validated JSON + optional portrait/QR
-- `POST /api/remove` -> transparent PNG portrait cutout
+- `GET /health` -> `"version": "2.3.0"`, `"render_card_pack": true`, `"pdfplumber_enabled": true`, `"tesseract_enabled": true`, `"pack_outputs": ["color_normal", "normal_grayscale", "a4_mirror_color", "a4_mirror_grayscale"]`
+- `POST /api/render-card-pack` -> Single-pass extraction + cutout generating all **4 print-ready PNGs**:
+  1. **Color Normal** (`color_normal_<Name>.png`, side-by-side `2850x869`)
+  2. **Normal Grayscale** (`normal_grayscale_<Name>.png`, side-by-side `2850x869`, portrait grayscale)
+  3. **A4 Mirrored Color** (`a4_mirrored_color_<Name>.png`, 300 DPI `2480x3508` PVC heat-transfer sheet)
+  4. **Grayscale A4 Mirrored** (`grayscale_a4_mirrored_<Name>.png`, 300 DPI `2480x3508` PVC sheet)
+  - Pass `tg_bot_token` + `tg_chat_id` for direct Render-to-Telegram delivery (avoids Edge Function RAM/timeout bottlenecks); omit them to receive a `ZIP_STORED` archive of all 4 PNGs.
+- `POST /api/render-card-png` -> Single PNG with `mode=color|grayscale|bw` and `layout=normal|a4_mirrored`
+- `POST /api/extract-card-json` -> Validated `fayda-card-json-v1` JSON
+- `POST /api/render-card-json` -> Render directly from JSON + optional portrait/QR
+- `POST /api/remove` -> Transparent PNG portrait cutout

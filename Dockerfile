@@ -29,4 +29,4 @@ RUN python -c "from rembg import new_session; new_session('u2netp')" || echo "u2
 COPY . .
 
 EXPOSE 7860
-CMD ["sh", "-c", "uvicorn app:app --host 0.0.0.0 --port ${PORT} --workers 1 --timeout-keep-alive 15"]
+CMD ["sh", "-c", "uvicorn app:app --host 0.0.0.0 --port ${PORT} --workers 1 --timeout-keep-alive 75"]
