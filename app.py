@@ -7,7 +7,10 @@ Fayda Render API — FastAPI backend for:
 Optimized for Render Free Tier (512 MB RAM) using u2netp by default with automatic memory cleanup
 and graceful near-white portrait cutout fallback.
 """
+import datetime
 import gc
+import hashlib
+import hmac
 import io
 import json
 import os
@@ -53,7 +56,7 @@ POST_PROCESS_MASK = os.getenv("POST_PROCESS_MASK", "0").strip() == "1"
 FORCE_REMBG = os.getenv("FORCE_REMBG", "0").strip() == "1"
 HERE = Path(__file__).resolve().parent
 
-app = FastAPI(title="Fayda Render API", version="2.3.0")
+app = FastAPI(title="Fayda Render API", version="2.4.1")
 app.add_middleware(
     CORSMiddleware,
     allow_origins=["*"],
@@ -278,21 +281,23 @@ def get_session():
 
 
 def _is_clean_uniform_bg(img: Image.Image) -> Tuple[bool, Tuple[float, float, float]]:
-    """Vectorized studio/white/plain border detector so 0.1 vCPU skips heavy ONNX inference."""
+    """Robust studio/plain border detector using median + upper-34% border inliers so official
+    eFayda studio portraits never trigger 200 MB ONNX OOM on Render Free Tier (0.1 vCPU / 512 MB)."""
     arr = np.asarray(img.convert("RGB"), dtype=np.float32)
     h, w, _ = arr.shape
     if w < 16 or h < 16:
         return False, (255.0, 255.0, 255.0)
-    top_row = arr[min(2, h - 1), :: max(1, w // 18)]
-    y_stop = max(1, int(h * 0.48))
-    y_step = max(1, h // 18)
+    top_row = arr[min(2, h - 1), :: max(1, w // 24)]
+    y_stop = max(1, int(h * 0.34))
+    y_step = max(1, h // 24)
     left_col = arr[:y_stop:y_step, min(2, w - 1)]
     right_col = arr[:y_stop:y_step, max(0, w - 3)]
     samples = np.concatenate([top_row, left_col, right_col], axis=0)
-    mean_rgb = samples.mean(axis=0)
-    max_std = float(samples.std(axis=0).max())
-    mr, mg, mb = float(mean_rgb[0]), float(mean_rgb[1]), float(mean_rgb[2])
-    is_light_or_plain = (min(mr, mg, mb) >= 185.0 and max_std <= 20.0) or (max_std <= 11.0)
+    med_rgb = np.median(samples, axis=0)
+    dist = np.sqrt(((samples - med_rgb) ** 2).sum(axis=1))
+    inlier_ratio = float((dist <= 48.0).mean())
+    mr, mg, mb = float(med_rgb[0]), float(med_rgb[1]), float(med_rgb[2])
+    is_light_or_plain = (min(mr, mg, mb) >= 165.0 and inlier_ratio >= 0.72) or (inlier_ratio >= 0.84)
     return is_light_or_plain, (mr, mg, mb)
 
 
@@ -437,13 +442,38 @@ def _fmt_gc_date(d: str) -> str:
     return s
 
 
-def _make_sn(fan_digits: str) -> str:
-    digits = re.sub(r"\D", "", fan_digits or "")
+def _js_imul(a: int, b: int) -> int:
+    res = (a * b) & 0xFFFFFFFF
+    return res - 0x100000000 if (res & 0x80000000) else res
+
+
+def _make_sn(fan_digits: str, fin_val: str = "") -> str:
+    """Exact parity with Mini App app.js makeSN((fan_number || '') + (id_number_spaced || ''))."""
+    fan_clean = re.sub(r"\D", "", fan_digits or "")
+    fin_digits = re.sub(r"\D", "", fin_val or "")
+    fin_spaced = f"{fin_digits[:4]} {fin_digits[4:8]} {fin_digits[8:12]}" if len(fin_digits) == 12 else ""
+    seed = (fan_clean + fin_spaced) or "0000000000000000"
     h = 2166136261
-    for ch in (digits or "0000000000000000"):
-        h ^= ord(ch)
-        h = (h * 16777619) & 0xFFFFFFFF
-    return str(10000000 + (h % 89999999))
+    for ch in seed:
+        h = (h ^ ord(ch)) & 0xFFFFFFFF
+        if h & 0x80000000:
+            h -= 0x100000000
+        h = _js_imul(h, 16777619)
+    return str(10000000 + (abs(h) % 90000000))
+
+
+def _gc_to_ec(year: int, month: int, day: int) -> str:
+    """Exact parity with Mini App app.js toEC() Gregorian -> Ethiopian Calendar (YYYY/MM/DD)."""
+    a = (14 - month) // 12
+    yy = year + 4800 - a
+    mm = month + 12 * a - 3
+    j = day + ((153 * mm + 2) // 5) + 365 * yy + (yy // 4) - (yy // 100) + (yy // 400) - 32045
+    r = (j - 1723856) % 1461
+    n = (r % 365) + 365 * (r // 1460)
+    ec_y = 4 * ((j - 1723856) // 1461) + (r // 365) - (r // 1460)
+    ec_m = (n // 30) + 1
+    ec_d = (n % 30) + 1
+    return f"{ec_y}/{ec_m:02d}/{ec_d:02d}"
 
 
 _DEMO_FANS = {"0000111122223333", "0000000000000000", "1111222233334444"}
@@ -887,12 +917,12 @@ def _get_baked_base_canvases(template_id: str) -> Tuple[Image.Image, Image.Image
     draw_text_fit(
         db,
         "ይህ መታወቂያ ጠፍቶ ካገኛችሁት በአቅራቢያዎ ላለ ፖሊስ ጣቢያ ወይም ለተቋሙ ያስረክቡ። ለተጨማሪ 9779 ላይ ይደውሉ ወይም id.et/cardprint ይጎብኙ።",
-        sx(55), sy(577), sy(12.2), (17, 24, 39), bold=True, max_w=sx(692),
+        sx(55), sy(576), sy(15.2), (17, 24, 39), bold=True, max_w=sx(696),
     )
     draw_text_fit(
         db,
         "If lost and found, please return to nearby police station or to the institution. Call 9779 or visit id.et/cardprint for more.",
-        sx(55), sy(597), sy(12.2), (17, 24, 39), bold=True, max_w=sx(692),
+        sx(55), sy(601), sy(15.2), (17, 24, 39), bold=True, max_w=sx(696),
     )
     db.rounded_rectangle([int(round(sx(764))), int(round(sy(564))), int(round(sx(764 + 200))), int(round(sy(564 + 36)))], radius=int(round(sx(7))), fill=(255, 255, 255))
 
@@ -926,7 +956,7 @@ def render_id_card_pair(
     is_tpl2 = str(template_id).strip() == "2"
     INK = (11, 15, 20, 255)
     INK_RGB = (11, 15, 20)
-    OLIVE = (142, 159, 110, 255) if is_tpl2 else (91, 88, 34, 255)
+    OLIVE = (142, 159, 110, 255) if is_tpl2 else (180, 94, 42, 255)
     OLIVE_RGB = OLIVE[:3]
     lbl_bold = not is_tpl2
     lbls = labels or {}
@@ -1063,7 +1093,7 @@ def render_id_card_pair(
     sn_entry = lbls.get("serial_number") if isinstance(lbls, dict) else None
     sn_en_lbl = str((sn_entry or {}).get("en") or "SN").strip()
     draw_text_fit(db, f"{sn_en_lbl} :", sx(778), sy(588), sy(17), OLIVE_RGB, bold=True, max_w=sx(42))
-    sn_val = fields.get("serial_number") or _make_sn(fan_raw)
+    sn_val = fields.get("serial_number") or _make_sn(fan_raw, fields.get("id_number", ""))
     draw_text_fit(db, sn_val, sx(816), sy(589), sy(22), INK_RGB, bold=True, max_w=sx(140))
 
     pair = Image.new("RGB", (CW * 2 + GAP, CH), (255, 255, 255))
@@ -1097,25 +1127,28 @@ def health():
     return {
         "ok": True,
         "service": "fayda-render-api",
-        "version": "2.3.0",
+        "version": "2.4.1",
         "model": MODEL_NAME,
         "alpha_matting": ALPHA_MATTING,
         "post_process_mask": POST_PROCESS_MASK,
         "force_rembg": FORCE_REMBG,
         "render_card_png": True,
         "render_card_pack": True,
+        "render_card_pack_tg": True,
+        "render_card_pack_async": True,
         "pack_outputs": ["color_normal", "normal_grayscale", "a4_mirror_color", "a4_mirror_grayscale"],
         "ethiopic_font": bool(fonts.get("am_bold") or fonts.get("am_reg")),
         "cached_templates": sorted(_base_canvas_cache.keys()),
         "scipy_fast_cutout": _scipy_bin_prop is not None,
         "pdfplumber_enabled": _pdfplumber is not None,
         "tesseract_enabled": bool(shutil.which("tesseract")),
+        "tesseract_path": shutil.which("tesseract") or "",
     }
 
 
 @app.post("/api/remove")
-async def api_remove(file: UploadFile = File(...), background_tasks: BackgroundTasks = None):
-    raw = await file.read()
+def api_remove(file: UploadFile = File(...), background_tasks: BackgroundTasks = None):
+    raw = file.file.read()
     if not raw:
         raise HTTPException(status_code=400, detail="Empty file")
     try:
@@ -1464,103 +1497,133 @@ def extract_pdf_assets_from_bytes(raw_pdf: bytes) -> Dict[str, object]:
     return out
 
 
-def _ocr_crop_line(crop: Image.Image, whitelist: str = "0123456789/|ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz:- ") -> str:
-    """Run fast single-line Tesseract OCR on a clean thresholded + white-padded crop."""
+def _run_tesseract_png(png_bytes: bytes, whitelist: str, psm: str = "7", timeout_s: int = 15) -> str:
+    cmd = [
+        "tesseract",
+        "stdin",
+        "stdout",
+        "--psm",
+        psm,
+        "-l",
+        "eng",
+        "-c",
+        f"tessedit_char_whitelist={whitelist}",
+    ]
+    res = subprocess.run(cmd, input=png_bytes, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, timeout=timeout_s)
+    if res.returncode == 0:
+        return re.sub(r"\s+", " ", res.stdout.decode("utf-8", errors="ignore")).strip()
+    return ""
+
+
+def _ocr_crop_line(
+    crop: Image.Image,
+    whitelist: str = "0123456789/|ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz:- ",
+    validator=None,
+) -> str:
+    """Robust Tesseract OCR tuned for Render Free (0.1 vCPU): 15s timeout, adaptive threshold + gray fallback, multi-PSM."""
     if not shutil.which("tesseract"):
         return ""
     try:
         g = crop.convert("L")
         arr = np.asarray(g, dtype=np.uint8)
-        bw = np.where(arr < 155, 0, 255).astype(np.uint8)
-        # Add 16px crisp white border so Tesseract never clips edge digits
-        padded = np.pad(bw, ((16, 16), (16, 16)), mode="constant", constant_values=255)
-        prep = Image.fromarray(padded, "L")
-        if prep.size[1] < 80:
-            prep = prep.resize((prep.size[0] * 2, prep.size[1] * 2), Image.Resampling.BILINEAR)
-        buf = io.BytesIO()
-        prep.save(buf, format="PNG")
-        cmd = [
-            "tesseract",
-            "stdin",
-            "stdout",
-            "--psm",
-            "7",
-            "-l",
-            "eng",
-            "-c",
-            f"tessedit_char_whitelist={whitelist}",
+        p5 = float(np.percentile(arr, 5))
+        p85 = float(np.percentile(arr, 85))
+        dyn_thr = int(max(115, min(195, p5 + (p85 - p5) * 0.56)))
+
+        candidates = [
+            (np.where(arr < dyn_thr, 0, 255).astype(np.uint8), "7"),
+            (np.where(arr < 165, 0, 255).astype(np.uint8), "6"),
+            (arr, "7"),
         ]
-        res = subprocess.run(cmd, input=buf.getvalue(), stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, timeout=4)
-        if res.returncode == 0:
-            return re.sub(r"\s+", " ", res.stdout.decode("utf-8", errors="ignore")).strip()
+        best = ""
+        for mat, psm in candidates:
+            padded = np.pad(mat, ((18, 18), (18, 18)), mode="constant", constant_values=255)
+            prep = Image.fromarray(padded, "L")
+            if prep.size[1] < 90:
+                prep = prep.resize((prep.size[0] * 2, prep.size[1] * 2), Image.Resampling.BILINEAR)
+            buf = io.BytesIO()
+            prep.save(buf, format="PNG")
+            txt = _run_tesseract_png(buf.getvalue(), whitelist, psm=psm, timeout_s=15)
+            if txt:
+                if not best:
+                    best = txt
+                if validator is None or validator(txt):
+                    return txt
+        return best
     except Exception:
-        pass
-    return ""
+        return ""
 
 
 def _extract_mini_card_ocr_fields(fz_front: Optional[Image.Image], fz_back: Optional[Image.Image]) -> Dict[str, str]:
-    """Read Date of Expiry, Date of Issue (from fzImg0), and FIN (from fzImg1) via parallel targeted crop OCR."""
+    """Read Date of Expiry, Date of Issue (from fzImg0), and FIN (from fzImg1) with robust crop + multi-PSM OCR."""
     found: Dict[str, str] = {}
     if not shutil.which("tesseract"):
         return found
 
-    jobs: List[Tuple[str, Image.Image, str]] = []
+    date_pat = re.compile(r"\b(?:20\d{2}/(?:Jan|Feb|Mar|Apr|May|Jun|Jul|Aug|Sep|Oct|Nov|Dec|\d{1,2})/\d{1,2}|\d{1,2}/\d{1,2}/20\d{2})\b", re.I)
+
+    def _has_date(s: str) -> bool:
+        return bool(date_pat.search(s))
+
+    def _has_12_digits(s: str) -> bool:
+        c = s.replace("O", "0").replace("o", "0").replace("I", "1").replace("l", "1").replace("|", "1")
+        return len(re.sub(r"\D", "", c)) >= 12
+
     if fz_front is not None:
         w, h = fz_front.size
-        bx = EFAYDA_MINI_CARD_OCR_BOXES["fzImg0_expiry"]
-        exp_crop = fz_front.crop((int(w * bx[0]), int(h * bx[1]), int(w * bx[2]), int(h * bx[3])))
-        jobs.append(("expiry", exp_crop, "0123456789/|ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz "))
+        wl_dt = "0123456789/|ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz "
+        exp_txt = ""
+        for bx in (EFAYDA_MINI_CARD_OCR_BOXES["fzImg0_expiry"], (0.100, 0.758, 0.585, 0.815)):
+            crop = fz_front.crop((int(w * bx[0]), int(h * bx[1]), int(w * bx[2]), int(h * bx[3])))
+            exp_txt = _ocr_crop_line(crop, wl_dt, validator=_has_date)
+            del crop
+            if _has_date(exp_txt):
+                break
+        if exp_txt:
+            m_ec_dmy = re.search(r"\b(\d{1,2})/(\d{1,2})/(20\d{2})\b", exp_txt)
+            all_ymd = re.findall(r"\b(20\d{2}/(?:Jan|Feb|Mar|Apr|May|Jun|Jul|Aug|Sep|Oct|Nov|Dec|\d{1,2})/\d{1,2})\b", exp_txt, re.I)
+            all_ymd.sort(key=_extract_year)
+            if m_ec_dmy:
+                found["expiry_date_eth"] = f"{m_ec_dmy.group(3)}/{int(m_ec_dmy.group(2)):02d}/{int(m_ec_dmy.group(1)):02d}"
+            elif len(all_ymd) >= 2:
+                found["expiry_date_eth"] = all_ymd[0]
+            if all_ymd:
+                found["expiry_date"] = _fmt_gc_date(all_ymd[-1])
 
-        bi = EFAYDA_MINI_CARD_OCR_BOXES["fzImg0_issue"]
-        iss_crop = fz_front.crop((int(w * bi[0]), int(h * bi[1]), int(w * bi[2]), int(h * bi[3]))).rotate(-90, expand=True)
-        jobs.append(("issue", iss_crop, "0123456789/|ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz "))
+        iss_txt = ""
+        for bi in (EFAYDA_MINI_CARD_OCR_BOXES["fzImg0_issue"], (0.865, 0.155, 0.948, 0.525)):
+            crop = fz_front.crop((int(w * bi[0]), int(h * bi[1]), int(w * bi[2]), int(h * bi[3]))).rotate(-90, expand=True)
+            iss_txt = _ocr_crop_line(crop, wl_dt, validator=_has_date)
+            del crop
+            if _has_date(iss_txt):
+                break
+        if iss_txt:
+            all_d = date_pat.findall(iss_txt)
+            if len(all_d) >= 2:
+                all_d.sort(key=_extract_year)
+                m_dmy = re.match(r"^(\d{1,2})/(\d{1,2})/(20\d{2})$", all_d[0])
+                found["date_of_issue_eth"] = (
+                    f"{m_dmy.group(3)}/{int(m_dmy.group(2)):02d}/{int(m_dmy.group(1)):02d}" if m_dmy else all_d[0]
+                )
+                found["date_of_issue"] = _fmt_gc_date(all_d[-1])
+            elif len(all_d) == 1:
+                found["date_of_issue"] = _fmt_gc_date(all_d[0])
 
     if fz_back is not None:
         w, h = fz_back.size
-        bf = EFAYDA_MINI_CARD_OCR_BOXES["fzImg1_fin"]
-        fin_crop = fz_back.crop((int(w * bf[0]), int(h * bf[1]), int(w * bf[2]), int(h * bf[3])))
-        jobs.append(("fin", fin_crop, "0123456789FIN -"))
-
-    if not jobs:
-        return found
-
-    results: Dict[str, str] = {}
-    with ThreadPoolExecutor(max_workers=min(3, len(jobs))) as pool:
-        futs = [(key, pool.submit(_ocr_crop_line, crop, wl)) for key, crop, wl in jobs]
-        for key, fut in futs:
-            try:
-                results[key] = fut.result(timeout=5) or ""
-            except Exception:
-                results[key] = ""
-
-    exp_txt = results.get("expiry", "")
-    if exp_txt:
-        m_ec_dmy = re.search(r"\b(\d{1,2})/(\d{1,2})/(20\d{2})\b", exp_txt)
-        all_ymd = re.findall(r"\b(20\d{2}/(?:Jan|Feb|Mar|Apr|May|Jun|Jul|Aug|Sep|Oct|Nov|Dec|\d{1,2})/\d{1,2})\b", exp_txt, re.I)
-        all_ymd.sort(key=_extract_year)
-        if m_ec_dmy:
-            found["expiry_date_eth"] = f"{m_ec_dmy.group(3)}/{int(m_ec_dmy.group(2)):02d}/{int(m_ec_dmy.group(1)):02d}"
-        elif len(all_ymd) >= 2:
-            found["expiry_date_eth"] = all_ymd[0]
-        if all_ymd:
-            found["expiry_date"] = _fmt_gc_date(all_ymd[-1])
-
-    iss_txt = results.get("issue", "")
-    if iss_txt:
-        all_d = re.findall(r"\b((?:20\d{2})/(?:Jan|Feb|Mar|Apr|May|Jun|Jul|Aug|Sep|Oct|Nov|Dec|\d{1,2})/\d{1,2}|\d{1,2}/\d{1,2}/20\d{2})\b", iss_txt, re.I)
-        if len(all_d) >= 2:
-            all_d.sort(key=_extract_year)
-            found["date_of_issue_eth"] = all_d[0]
-            found["date_of_issue"] = _fmt_gc_date(all_d[-1])
-        elif len(all_d) == 1:
-            found["date_of_issue"] = _fmt_gc_date(all_d[0])
-
-    fin_txt = results.get("fin", "")
-    if fin_txt:
-        digits = re.sub(r"\D", "", fin_txt)
-        if len(digits) >= 12:
-            d12 = digits[-12:]
-            if d12 not in _DEMO_FINS:
+        wl_fin = "0123456789FINOolI| -"
+        fin_txt = ""
+        for bf in (EFAYDA_MINI_CARD_OCR_BOXES["fzImg1_fin"], (0.555, 0.638, 0.945, 0.698)):
+            crop = fz_back.crop((int(w * bf[0]), int(h * bf[1]), int(w * bf[2]), int(h * bf[3])))
+            fin_txt = _ocr_crop_line(crop, wl_fin, validator=_has_12_digits)
+            del crop
+            if _has_12_digits(fin_txt):
+                break
+        if fin_txt:
+            cleaned = fin_txt.replace("O", "0").replace("o", "0").replace("I", "1").replace("l", "1").replace("|", "1")
+            m_fin = re.search(r"(\d{4})\s*[\- ]?\s*(\d{4})\s*[\- ]?\s*(\d{4})", cleaned)
+            d12 = "".join(m_fin.groups()) if m_fin else re.sub(r"\D", "", cleaned)[-12:]
+            if len(d12) == 12 and d12 not in _DEMO_FINS:
                 found["id_number"] = f"{d12[:4]}-{d12[4:8]}-{d12[8:12]}"
 
     return found
@@ -1726,6 +1789,17 @@ def extract_fayda_json_from_bytes(
         warnings.append("PDF has no selectable text layer.")
     else:
         media["source_type"] = "text_pdf"
+
+    # Fallback to today / today+8y (matching Mini App app.js) only if Issue or Expiry date was not readable
+    now_dt = datetime.datetime.now(datetime.timezone(datetime.timedelta(hours=3)))
+    if not values.get("date_of_issue"):
+        values["date_of_issue"] = f"{now_dt.year}/{_MONTHS[now_dt.month - 1]}/{now_dt.day:02d}"
+    if not values.get("date_of_issue_eth"):
+        values["date_of_issue_eth"] = _gc_to_ec(now_dt.year, now_dt.month, now_dt.day)
+    if not values.get("expiry_date"):
+        values["expiry_date"] = f"{now_dt.year + 8}/{_MONTHS[now_dt.month - 1]}/{now_dt.day:02d}"
+    if not values.get("expiry_date_eth"):
+        values["expiry_date_eth"] = _gc_to_ec(now_dt.year + 8, now_dt.month, now_dt.day)
 
     return validate_card_json_for_render(doc)
 
@@ -1944,7 +2018,7 @@ def _render_from_efayda_card_image(
 
 
 @app.post("/api/render-card-png")
-async def api_render_card_png(
+def api_render_card_png(
     file: UploadFile = File(...),
     template: str = Form("1"),
     mode: str = Form("color"),
@@ -1954,7 +2028,7 @@ async def api_render_card_png(
     background_tasks: BackgroundTasks = None,
 ):
     t_req0 = time.perf_counter()
-    raw = await file.read()
+    raw = file.file.read()
     if not raw or not raw.startswith(b"%PDF"):
         raise HTTPException(status_code=400, detail="Valid Fayda PDF file required")
     try:
@@ -2044,12 +2118,12 @@ async def api_render_card_png(
 
 
 @app.post("/api/extract-card-json")
-async def api_extract_card_json(
+def api_extract_card_json(
     file: UploadFile = File(...),
     template: str = Form("1"),
     mode: str = Form("color"),
 ):
-    raw = await file.read()
+    raw = file.file.read()
     if not raw or not raw.startswith(b"%PDF"):
         raise HTTPException(status_code=400, detail="Valid Fayda PDF file required")
     try:
@@ -2061,7 +2135,7 @@ async def api_extract_card_json(
 
 
 @app.post("/api/render-card-json")
-async def api_render_card_json(
+def api_render_card_json(
     card_json: str = Form(...),
     portrait_file: Optional[UploadFile] = File(None),
     qr_file: Optional[UploadFile] = File(None),
@@ -2084,11 +2158,11 @@ async def api_render_card_json(
     portrait: Optional[Image.Image] = None
     qr_img: Optional[Image.Image] = None
     if portrait_file is not None:
-        pb = await portrait_file.read()
+        pb = portrait_file.file.read()
         if pb:
             portrait = Image.open(io.BytesIO(pb)).convert("RGBA")
     if qr_file is not None:
-        qb = await qr_file.read()
+        qb = qr_file.file.read()
         if qb:
             qr_img = Image.open(io.BytesIO(qb)).convert("RGBA")
 
@@ -2214,7 +2288,7 @@ def render_front_variants_and_back_from_json(
     is_tpl2 = str(template_id).strip() == "2"
     INK = (11, 15, 20, 255)
     INK_RGB = (11, 15, 20)
-    OLIVE = (142, 159, 110, 255) if is_tpl2 else (91, 88, 34, 255)
+    OLIVE = (142, 159, 110, 255) if is_tpl2 else (180, 94, 42, 255)
     OLIVE_RGB = OLIVE[:3]
     lbl_bold = not is_tpl2
 
@@ -2353,7 +2427,7 @@ def render_front_variants_and_back_from_json(
     sn_entry = lbls.get("serial_number") if isinstance(lbls, dict) else None
     sn_en_lbl = str((sn_entry or {}).get("en") or "SN").strip()
     draw_text_fit(db, f"{sn_en_lbl} :", sx(778), sy(588), sy(17), OLIVE_RGB, bold=True, max_w=sx(42))
-    sn_val = fields.get("serial_number") or _make_sn(fan_raw)
+    sn_val = fields.get("serial_number") or _make_sn(fan_raw, fields.get("id_number", ""))
     draw_text_fit(db, sn_val, sx(816), sy(589), sy(22), INK_RGB, bold=True, max_w=sx(140))
 
     return front_col.convert("RGB"), front_gray.convert("RGB"), back, {
@@ -2374,8 +2448,50 @@ def _compose_side_by_side(front_rgb: Image.Image, back_rgb: Image.Image) -> Imag
     return pair
 
 
+def _tg_edit_status(bot_token: str, chat_id: str, message_id: int, text: str) -> None:
+    """Best-effort live status edit in Telegram so the user always sees real-time progress."""
+    if not bot_token or not chat_id or not message_id or message_id <= 0:
+        return
+    try:
+        payload = json.dumps({
+            "chat_id": str(chat_id),
+            "message_id": int(message_id),
+            "text": text[:4000],
+            "disable_web_page_preview": True,
+        }).encode("utf-8")
+        req = urllib.request.Request(
+            f"https://api.telegram.org/bot{bot_token}/editMessageText",
+            data=payload,
+            headers={"Content-Type": "application/json"},
+            method="POST",
+        )
+        with urllib.request.urlopen(req, timeout=8) as _r:
+            _r.read()
+    except Exception:
+        pass
+
+
+def _tg_download_file_bytes(bot_token: str, tg_file_id: str) -> Tuple[Optional[bytes], str]:
+    """Download a PDF directly from Telegram Bot API on Render (avoids Edge Function RAM/transfer hop)."""
+    try:
+        gf_url = f"https://api.telegram.org/bot{bot_token}/getFile?file_id={urllib.request.quote(str(tg_file_id), safe='')}"
+        with urllib.request.urlopen(gf_url, timeout=15) as r1:
+            j1 = json.loads(r1.read().decode("utf-8", errors="replace"))
+        fp = str(((j1 or {}).get("result") or {}).get("file_path") or "")
+        if not fp:
+            return None, "Could not resolve Telegram file_path via getFile."
+        dl_url = f"https://api.telegram.org/file/bot{bot_token}/{fp}"
+        with urllib.request.urlopen(dl_url, timeout=30) as r2:
+            data = r2.read()
+        if not data or not data.startswith(b"%PDF"):
+            return None, "Downloaded Telegram file is not a valid PDF."
+        return data, ""
+    except Exception as exc:
+        return None, f"Telegram PDF download failed: {exc}"
+
+
 def _send_png_to_telegram(bot_token: str, chat_id: str, filename: str, png_bytes: bytes, caption: str) -> Dict[str, object]:
-    """Upload one PNG directly to Telegram Bot API sendDocument using pure stdlib (zero extra deps)."""
+    """Upload one PNG directly to Telegram Bot API sendDocument with 1 automatic retry."""
     boundary = f"----FaydaPack{uuid.uuid4().hex}"
     parts: List[bytes] = []
 
@@ -2393,33 +2509,184 @@ def _send_png_to_telegram(bot_token: str, chat_id: str, filename: str, png_bytes
     parts.append(png_bytes)
     parts.append(f"\r\n--{boundary}--\r\n".encode("utf-8"))
     body = b"".join(parts)
+    del parts
 
     url = f"https://api.telegram.org/bot{bot_token}/sendDocument"
-    req = urllib.request.Request(
-        url,
-        data=body,
-        headers={
-            "Content-Type": f"multipart/form-data; boundary={boundary}",
-            "Content-Length": str(len(body)),
-        },
-        method="POST",
-    )
+    last_err = "Telegram sendDocument failed"
+    for attempt in range(2):
+        req = urllib.request.Request(
+            url,
+            data=body,
+            headers={
+                "Content-Type": f"multipart/form-data; boundary={boundary}",
+                "Content-Length": str(len(body)),
+            },
+            method="POST",
+        )
+        try:
+            with urllib.request.urlopen(req, timeout=35) as resp:
+                j = json.loads(resp.read().decode("utf-8", errors="replace"))
+                if j and j.get("ok"):
+                    fid = str(((j.get("result") or {}).get("document") or {}).get("file_id") or "")
+                    del body
+                    return {"ok": True, "file_id": fid}
+                last_err = str((j or {}).get("description") or "Telegram sendDocument failed")
+        except urllib.error.HTTPError as he:
+            err_body = he.read().decode("utf-8", errors="replace")[:160]
+            last_err = f"Telegram HTTP {he.code}: {err_body}"
+            if he.code in (400, 401, 403, 404):
+                break
+        except Exception as exc:
+            last_err = str(exc)
+        if attempt == 0:
+            time.sleep(0.8)
+    del body
+    return {"ok": False, "error": last_err}
+
+
+def _execute_card_pack_pipeline(
+    raw: bytes,
+    filename_hint: str,
+    template: str = "1",
+    target_mb: float = 0.0,
+    base_name: str = "",
+    tg_bot_token: str = "",
+    tg_chat_id: str = "",
+    caption_prefix: str = "",
+    status_msg_id: int = 0,
+    t_req0: Optional[float] = None,
+):
+    """Memory-safe single-pass 4-output pipeline (frees large PDF/fzImg buffers before building A4 sheets)."""
+    t0 = t_req0 if t_req0 is not None else time.perf_counter()
+    bot_tok = tg_bot_token.strip()
+    chat_id = tg_chat_id.strip()
+    direct_tg = bool(bot_tok and chat_id)
+
+    if not raw or not raw.startswith(b"%PDF"):
+        raise HTTPException(status_code=400, detail="Valid Fayda PDF file required")
+
+    if direct_tg and status_msg_id:
+        _tg_edit_status(bot_tok, chat_id, status_msg_id, "⏳ Step 2/3: Extracting ID fields & rendering 4 HD PNGs…")
+
+    if not _render_lock.acquire(timeout=25):
+        raise HTTPException(status_code=503, detail="Render worker busy, please retry.")
     try:
-        with urllib.request.urlopen(req, timeout=28) as resp:
-            j = json.loads(resp.read().decode("utf-8", errors="replace"))
-            if j and j.get("ok"):
-                fid = str(((j.get("result") or {}).get("document") or {}).get("file_id") or "")
-                return {"ok": True, "file_id": fid}
-            return {"ok": False, "error": str((j or {}).get("description") or "Telegram sendDocument failed")}
-    except urllib.error.HTTPError as he:
-        err_body = he.read().decode("utf-8", errors="replace")[:160]
-        return {"ok": False, "error": f"Telegram HTTP {he.code}: {err_body}"}
-    except Exception as exc:
-        return {"ok": False, "error": str(exc)}
+        assets = extract_pdf_assets_from_bytes(raw)
+        sheet_img = assets.get("sheet")
+        portrait = assets.get("portrait")
+        qr_img = assets.get("qr")
+
+        if sheet_img is not None:
+            rgb = sheet_img.convert("RGB")  # type: ignore[union-attr]
+            w, h = rgb.size
+            gap_est = int(round(w * 0.018))
+            half_w = max(1, (w - gap_est) // 2)
+            S = CARD_SCALE
+            CW, CH = int(round(1024 * S)), int(round(644 * S))
+            front_col = rgb.crop((0, 0, half_w, h)).resize((CW, CH), Image.Resampling.LANCZOS)
+            back_rgb = rgb.crop((min(w - 1, w - half_w), 0, w, h)).resize((CW, CH), Image.Resampling.LANCZOS)
+            if str(template).strip() == "2":
+                front_col = ImageEnhance.Brightness(front_col).enhance(1.03)
+                back_rgb = ImageEnhance.Contrast(back_rgb).enhance(1.04)
+            front_gray = _apply_portrait_grayscale_on_front(front_col)
+            meta: Dict[str, object] = {"cutout_mode": "card-sheet-passthrough", "cutout_ms": 0, "name": base_name or "", "fcn": "", "missing_fields": []}
+            del rgb, sheet_img
+        else:
+            card_json = extract_fayda_json_from_bytes(raw, template_id=template, mode="color", assets=assets)
+            assets.clear()
+            del raw
+            gc.collect()
+            front_col, front_gray, back_rgb, meta = render_front_variants_and_back_from_json(
+                card_json,
+                portrait,  # type: ignore[arg-type]
+                qr_img,    # type: ignore[arg-type]
+                template_id=template,
+            )
+            del portrait, qr_img
+
+        disp_name = str(meta.get("name") or base_name or filename_hint or "Fayda").strip()
+        disp_name = re.sub(r"\.(?:pdf|png|jpe?g)$", "", disp_name, flags=re.I).strip() or "Fayda"
+        stem = _safe_file_stem(disp_name, "Fayda")
+
+        variants = [
+            ("color_normal", "🎨 Color Normal", f"color_normal_{stem}.png", lambda: _compose_side_by_side(front_col, back_rgb)),
+            ("normal_grayscale", "◑ Normal Grayscale", f"normal_grayscale_{stem}.png", lambda: _compose_side_by_side(front_gray, back_rgb)),
+            ("a4_mirror_color", "🖨 A4 Mirrored Color", f"a4_mirrored_color_{stem}.png", lambda: build_a4_mirrored_sheet(front_col, back_rgb)),
+            ("a4_mirror_grayscale", "🖨 Grayscale A4 Mirrored", f"grayscale_a4_mirrored_{stem}.png", lambda: build_a4_mirrored_sheet(front_gray, back_rgb)),
+        ]
+
+        t_render_done = time.perf_counter()
+
+        if direct_tg:
+            if status_msg_id:
+                _tg_edit_status(bot_tok, chat_id, status_msg_id, "⏳ Step 3/3: Uploading 4 PNGs directly to your chat (1/4)…")
+            sent_files: List[Dict[str, object]] = []
+            t_up0 = time.perf_counter()
+            pfx = f"{caption_prefix.strip()} · " if caption_prefix.strip() else ""
+            for idx, (key, label, fname, builder) in enumerate(variants, start=1):
+                if status_msg_id and idx > 1:
+                    _tg_edit_status(bot_tok, chat_id, status_msg_id, f"⏳ Step 3/3: Uploading 4 PNGs directly to your chat ({idx}/4)…")
+                im_v = builder()
+                png_b = _encode_png_fast(im_v, target_mb=float(target_mb or 0.0))
+                del im_v
+                cap = f"{label} · {pfx}{disp_name}"
+                res_tg = _send_png_to_telegram(bot_tok, chat_id, fname, png_b, cap)
+                if not res_tg.get("ok"):
+                    raise HTTPException(status_code=502, detail=f"Telegram send failed on {key}: {res_tg.get('error')}")
+                sent_files.append({
+                    "key": key,
+                    "label": label,
+                    "filename": fname,
+                    "file_id": res_tg.get("file_id", ""),
+                    "size_bytes": len(png_b),
+                })
+                del png_b
+                gc.collect()
+
+            upload_ms = int((time.perf_counter() - t_up0) * 1000)
+            total_ms = int((time.perf_counter() - t0) * 1000)
+            del front_col, front_gray, back_rgb
+            gc.collect()
+            return {
+                "ok": True,
+                "version": "2.4.1",
+                "name": disp_name,
+                "fcn": str(meta.get("fcn") or ""),
+                "cutout_mode": str(meta.get("cutout_mode") or "none"),
+                "render_ms": int((t_render_done - t0) * 1000),
+                "upload_ms": upload_ms,
+                "total_ms": total_ms,
+                "missing_fields": meta.get("missing_fields") or [],
+                "files": sent_files,
+            }
+
+        zbuf = io.BytesIO()
+        with zipfile.ZipFile(zbuf, "w", compression=zipfile.ZIP_STORED) as zf_out:
+            for _key, _label, fname, builder in variants:
+                im_v = builder()
+                png_b = _encode_png_fast(im_v, target_mb=float(target_mb or 0.0))
+                del im_v
+                zf_out.writestr(fname, png_b)
+                del png_b
+        del front_col, front_gray, back_rgb
+        gc.collect()
+        total_ms = int((time.perf_counter() - t0) * 1000)
+        return Response(
+            content=zbuf.getvalue(),
+            media_type="application/zip",
+            headers={
+                "Content-Disposition": f'attachment; filename="{stem}_4pack.zip"',
+                "X-Render-Ms": str(total_ms),
+                "X-Cutout-Mode": str(meta.get("cutout_mode") or "none"),
+                "X-Pack-Outputs": "color_normal,normal_grayscale,a4_mirror_color,a4_mirror_grayscale",
+            },
+        )
+    finally:
+        _render_lock.release()
 
 
 @app.post("/api/render-card-pack")
-async def api_render_card_pack(
+def api_render_card_pack(
     file: UploadFile = File(...),
     template: str = Form("1"),
     target_mb: float = Form(0.0),
@@ -2427,133 +2694,311 @@ async def api_render_card_pack(
     tg_bot_token: str = Form(""),
     tg_chat_id: str = Form(""),
     caption_prefix: str = Form(""),
+    status_msg_id: int = Form(0),
     background_tasks: BackgroundTasks = None,
 ):
-    """Single-pass 4-output generator:
-       1. Color Normal            (side-by-side Front + Back)
-       2. Normal Grayscale        (side-by-side, portrait grayscale)
-       3. A4 Mirrored Color       (300 DPI A4 PVC heat-transfer sheet)
-       4. Grayscale A4 Mirrored   (300 DPI A4 PVC heat-transfer sheet, portrait grayscale)
-
-    - If tg_bot_token + tg_chat_id are provided, streams all 4 PNGs directly to Telegram and returns JSON summary.
-    - Otherwise returns a fast ZIP_STORED archive containing all 4 PNGs.
-    """
+    """Sync threadpool route (never blocks /health): accepts PDF file -> generates & sends all 4 PNGs."""
     t_req0 = time.perf_counter()
-    raw = await file.read()
-    if not raw or not raw.startswith(b"%PDF"):
-        raise HTTPException(status_code=400, detail="Valid Fayda PDF file required")
-
+    raw = file.file.read()
     try:
-        assets = extract_pdf_assets_from_bytes(raw)
-        sheet_img = assets.get("sheet")
-        portrait = assets.get("portrait")
-        qr_img = assets.get("qr")
-
-        if not _render_lock.acquire(timeout=20):
-            raise HTTPException(status_code=503, detail="Render worker busy, please retry.")
-        try:
-            if sheet_img is not None:
-                rgb = sheet_img.convert("RGB")  # type: ignore[union-attr]
-                w, h = rgb.size
-                gap_est = int(round(w * 0.018))
-                half_w = max(1, (w - gap_est) // 2)
-                S = CARD_SCALE
-                CW, CH = int(round(1024 * S)), int(round(644 * S))
-                front_col = rgb.crop((0, 0, half_w, h)).resize((CW, CH), Image.Resampling.LANCZOS)
-                back_rgb = rgb.crop((min(w - 1, w - half_w), 0, w, h)).resize((CW, CH), Image.Resampling.LANCZOS)
-                if str(template).strip() == "2":
-                    front_col = ImageEnhance.Brightness(front_col).enhance(1.03)
-                    back_rgb = ImageEnhance.Contrast(back_rgb).enhance(1.04)
-                front_gray = _apply_portrait_grayscale_on_front(front_col)
-                meta = {"cutout_mode": "card-sheet-passthrough", "cutout_ms": 0, "name": base_name or "", "fcn": "", "missing_fields": []}
-            else:
-                card_json = extract_fayda_json_from_bytes(raw, template_id=template, mode="color", assets=assets)
-                front_col, front_gray, back_rgb, meta = render_front_variants_and_back_from_json(
-                    card_json,
-                    portrait,  # type: ignore[arg-type]
-                    qr_img,    # type: ignore[arg-type]
-                    template_id=template,
-                )
-
-            disp_name = str(meta.get("name") or base_name or getattr(file, "filename", "") or "Fayda").strip()
-            disp_name = re.sub(r"\.(?:pdf|png|jpe?g)$", "", disp_name, flags=re.I).strip() or "Fayda"
-            stem = _safe_file_stem(disp_name, "Fayda")
-
-            variants = [
-                ("color_normal", "🎨 Color Normal", f"color_normal_{stem}.png", lambda: _compose_side_by_side(front_col, back_rgb)),
-                ("normal_grayscale", "◑ Normal Grayscale", f"normal_grayscale_{stem}.png", lambda: _compose_side_by_side(front_gray, back_rgb)),
-                ("a4_mirror_color", "🖨 A4 Mirrored Color", f"a4_mirrored_color_{stem}.png", lambda: build_a4_mirrored_sheet(front_col, back_rgb)),
-                ("a4_mirror_grayscale", "🖨 Grayscale A4 Mirrored", f"grayscale_a4_mirrored_{stem}.png", lambda: build_a4_mirrored_sheet(front_gray, back_rgb)),
-            ]
-
-            t_render_done = time.perf_counter()
-            direct_tg = bool(tg_bot_token.strip() and tg_chat_id.strip())
-
-            if direct_tg:
-                sent_files: List[Dict[str, object]] = []
-                t_up0 = time.perf_counter()
-                pfx = f"{caption_prefix.strip()} · " if caption_prefix.strip() else ""
-                for key, label, fname, builder in variants:
-                    im_v = builder()
-                    png_b = _encode_png_fast(im_v, target_mb=float(target_mb or 0.0))
-                    del im_v
-                    cap = f"{label} · {pfx}{disp_name}"
-                    res_tg = _send_png_to_telegram(tg_bot_token.strip(), tg_chat_id.strip(), fname, png_b, cap)
-                    if not res_tg.get("ok"):
-                        raise HTTPException(status_code=502, detail=f"Telegram send failed on {key}: {res_tg.get('error')}")
-                    sent_files.append({
-                        "key": key,
-                        "label": label,
-                        "filename": fname,
-                        "file_id": res_tg.get("file_id", ""),
-                        "size_bytes": len(png_b),
-                    })
-                    del png_b
-
-                upload_ms = int((time.perf_counter() - t_up0) * 1000)
-                total_ms = int((time.perf_counter() - t_req0) * 1000)
-                del front_col, front_gray, back_rgb
-                if background_tasks is not None:
-                    background_tasks.add_task(gc.collect)
-                return {
-                    "ok": True,
-                    "version": "2.3.0",
-                    "name": disp_name,
-                    "fcn": str(meta.get("fcn") or ""),
-                    "cutout_mode": str(meta.get("cutout_mode") or "none"),
-                    "render_ms": int((t_render_done - t_req0) * 1000),
-                    "upload_ms": upload_ms,
-                    "total_ms": total_ms,
-                    "missing_fields": meta.get("missing_fields") or [],
-                    "files": sent_files,
-                }
-
-            # Non-Telegram caller: pack all 4 PNGs into a fast zero-compression ZIP_STORED archive
-            zbuf = io.BytesIO()
-            with zipfile.ZipFile(zbuf, "w", compression=zipfile.ZIP_STORED) as zf_out:
-                for _key, _label, fname, builder in variants:
-                    im_v = builder()
-                    png_b = _encode_png_fast(im_v, target_mb=float(target_mb or 0.0))
-                    del im_v
-                    zf_out.writestr(fname, png_b)
-                    del png_b
-            del front_col, front_gray, back_rgb
-            total_ms = int((time.perf_counter() - t_req0) * 1000)
-            if background_tasks is not None:
-                background_tasks.add_task(gc.collect)
-            return Response(
-                content=zbuf.getvalue(),
-                media_type="application/zip",
-                headers={
-                    "Content-Disposition": f'attachment; filename="{stem}_4pack.zip"',
-                    "X-Render-Ms": str(total_ms),
-                    "X-Cutout-Mode": str(meta.get("cutout_mode") or "none"),
-                    "X-Pack-Outputs": "color_normal,normal_grayscale,a4_mirror_color,a4_mirror_grayscale",
-                },
-            )
-        finally:
-            _render_lock.release()
+        res = _execute_card_pack_pipeline(
+            raw=raw,
+            filename_hint=getattr(file, "filename", "") or "Fayda.pdf",
+            template=template,
+            target_mb=target_mb,
+            base_name=base_name,
+            tg_bot_token=tg_bot_token,
+            tg_chat_id=tg_chat_id,
+            caption_prefix=caption_prefix,
+            status_msg_id=int(status_msg_id or 0),
+            t_req0=t_req0,
+        )
+        if background_tasks is not None:
+            background_tasks.add_task(gc.collect)
+        return res
     except HTTPException:
         raise
     except Exception as exc:
         raise HTTPException(status_code=500, detail=str(exc)) from exc
+
+
+@app.post("/api/render-card-pack-tg")
+def api_render_card_pack_tg(
+    tg_bot_token: str = Form(...),
+    tg_chat_id: str = Form(...),
+    tg_file_id: str = Form(...),
+    filename: str = Form("Fayda.pdf"),
+    template: str = Form("1"),
+    target_mb: float = Form(0.0),
+    base_name: str = Form(""),
+    caption_prefix: str = Form(""),
+    status_msg_id: int = Form(0),
+    background_tasks: BackgroundTasks = None,
+):
+    """Direct Telegram file_id handoff: Render downloads the PDF straight from Telegram,
+    generates all 4 PNGs, updates status_msg_id live, and sends all 4 PNGs directly to chat."""
+    t_req0 = time.perf_counter()
+    bot_tok = tg_bot_token.strip()
+    chat_id = tg_chat_id.strip()
+    mid = int(status_msg_id or 0)
+    if not bot_tok or not chat_id or not tg_file_id.strip():
+        raise HTTPException(status_code=400, detail="tg_bot_token, tg_chat_id, and tg_file_id are required")
+
+    if mid:
+        _tg_edit_status(bot_tok, chat_id, mid, "⏳ Step 1/3: Downloading your PDF from Telegram…")
+
+    raw, dl_err = _tg_download_file_bytes(bot_tok, tg_file_id.strip())
+    if not raw:
+        raise HTTPException(status_code=502, detail=dl_err or "Could not download PDF from Telegram")
+
+    try:
+        res = _execute_card_pack_pipeline(
+            raw=raw,
+            filename_hint=filename or "Fayda.pdf",
+            template=template,
+            target_mb=target_mb,
+            base_name=base_name,
+            tg_bot_token=bot_tok,
+            tg_chat_id=chat_id,
+            caption_prefix=caption_prefix,
+            status_msg_id=mid,
+            t_req0=t_req0,
+        )
+        if background_tasks is not None:
+            background_tasks.add_task(gc.collect)
+        return res
+    except HTTPException:
+        raise
+    except Exception as exc:
+        raise HTTPException(status_code=500, detail=str(exc)) from exc
+
+
+# ---------------------------------------------------------------------------
+# Non-Blocking Async Bot Pack Worker (v2.4.0 — returns 202 Accepted in <50ms)
+# Eliminates Supabase Edge Function 150s wall-clock / EarlyDrop silent kills!
+# ---------------------------------------------------------------------------
+def _tg_send_text(bot_token: str, chat_id: str, text: str, parse_mode: str = "") -> int:
+    if not bot_token or not chat_id or not text:
+        return 0
+    try:
+        obj: Dict[str, object] = {
+            "chat_id": str(chat_id),
+            "text": text[:4000],
+            "disable_web_page_preview": True,
+        }
+        if parse_mode:
+            obj["parse_mode"] = parse_mode
+        req = urllib.request.Request(
+            f"https://api.telegram.org/bot{bot_token}/sendMessage",
+            data=json.dumps(obj).encode("utf-8"),
+            headers={"Content-Type": "application/json"},
+            method="POST",
+        )
+        with urllib.request.urlopen(req, timeout=12) as resp:
+            j = json.loads(resp.read().decode("utf-8", errors="replace"))
+            return int(((j or {}).get("result") or {}).get("message_id") or 0)
+    except Exception:
+        return 0
+
+
+def _tg_delete_msg(bot_token: str, chat_id: str, message_id: int) -> None:
+    if not bot_token or not chat_id or not message_id or message_id <= 0:
+        return
+    try:
+        req = urllib.request.Request(
+            f"https://api.telegram.org/bot{bot_token}/deleteMessage",
+            data=json.dumps({"chat_id": str(chat_id), "message_id": int(message_id)}).encode("utf-8"),
+            headers={"Content-Type": "application/json"},
+            method="POST",
+        )
+        with urllib.request.urlopen(req, timeout=8) as _r:
+            _r.read()
+    except Exception:
+        pass
+
+
+def _tg_update_or_send(bot_token: str, chat_id: str, message_id: int, text: str) -> int:
+    if message_id and message_id > 0:
+        try:
+            payload = json.dumps({
+                "chat_id": str(chat_id),
+                "message_id": int(message_id),
+                "text": text[:4000],
+                "disable_web_page_preview": True,
+            }).encode("utf-8")
+            req = urllib.request.Request(
+                f"https://api.telegram.org/bot{bot_token}/editMessageText",
+                data=payload,
+                headers={"Content-Type": "application/json"},
+                method="POST",
+            )
+            with urllib.request.urlopen(req, timeout=10) as resp:
+                j = json.loads(resp.read().decode("utf-8", errors="replace"))
+                if j and j.get("ok"):
+                    return message_id
+        except Exception:
+            pass
+    new_id = _tg_send_text(bot_token, chat_id, text)
+    return new_id or message_id
+
+
+def _sign_callback_payload(bot_token: str, job_id: str, chat_id: str, ok_flag: bool) -> str:
+    msg = f"fayda_pack_cb:{job_id}:{chat_id}:{1 if ok_flag else 0}".encode("utf-8")
+    return hmac.new(bot_token.encode("utf-8"), msg, hashlib.sha256).hexdigest()
+
+
+def _post_supabase_callback(callback_url: str, payload: Dict[str, object]) -> bool:
+    if not callback_url or not callback_url.startswith("http"):
+        return False
+    try:
+        body = json.dumps(payload).encode("utf-8")
+        req = urllib.request.Request(
+            callback_url,
+            data=body,
+            headers={"Content-Type": "application/json"},
+            method="POST",
+        )
+        with urllib.request.urlopen(req, timeout=20) as resp:
+            return 200 <= int(getattr(resp, "status", 200)) < 300
+    except Exception:
+        return False
+
+
+def _run_async_pack_job(job: Dict[str, object]) -> None:
+    job_id = str(job["job_id"])
+    bot_tok = str(job["tg_bot_token"])
+    chat_id = str(job["tg_chat_id"])
+    mid = int(job.get("status_msg_id") or 0)
+    cb_url = str(job.get("callback_url") or "").strip()
+    t0 = time.perf_counter()
+
+    try:
+        raw: Optional[bytes] = job.get("pdf_bytes")  # type: ignore[assignment]
+        tg_file_id = str(job.get("tg_file_id") or "").strip()
+        if not raw and tg_file_id:
+            mid = _tg_update_or_send(bot_tok, chat_id, mid, "⏳ Step 1/4: Downloading your PDF from Telegram…")
+            raw, dl_err = _tg_download_file_bytes(bot_tok, tg_file_id)
+            if not raw:
+                raise RuntimeError(dl_err or "Could not download PDF from Telegram.")
+
+        if not raw or not raw.startswith(b"%PDF"):
+            raise RuntimeError("Invalid PDF file received.")
+
+        res = _execute_card_pack_pipeline(
+            raw=raw,
+            filename_hint=str(job.get("filename") or "Fayda.pdf"),
+            template=str(job.get("template") or "1"),
+            target_mb=float(job.get("target_mb") or 0.0),
+            base_name=str(job.get("base_name") or ""),
+            tg_bot_token=bot_tok,
+            tg_chat_id=chat_id,
+            caption_prefix=str(job.get("caption_prefix") or ""),
+            status_msg_id=mid,
+            t_req0=t0,
+        )
+        job["pdf_bytes"] = None
+
+        files_list = res.get("files") if isinstance(res, dict) else []
+        primary = files_list[0] if isinstance(files_list, list) and files_list else {}
+        cb_ok = _post_supabase_callback(cb_url, {
+            "action": "botPackComplete",
+            "jobId": job_id,
+            "chatId": chat_id,
+            "botId": bot_tok.split(":", 1)[0] if ":" in bot_tok else "",
+            "sig": _sign_callback_payload(bot_tok, job_id, chat_id, True),
+            "statusMsgId": mid,
+            "name": str(res.get("name") or job.get("base_name") or "Fayda") if isinstance(res, dict) else "Fayda",
+            "fcn": str((res.get("fcn") if isinstance(res, dict) else "") or job.get("fcn") or ""),
+            "rate": float(job.get("rate") or 10.0),
+            "primaryFileId": str(primary.get("file_id") or "") if isinstance(primary, dict) else "",
+            "primaryFilename": str(primary.get("filename") or "") if isinstance(primary, dict) else "",
+            "flow": str(job.get("flow") or "pdf"),
+        })
+        if not cb_ok:
+            if mid:
+                _tg_delete_msg(bot_tok, chat_id, mid)
+            disp_n = str(res.get("name") or "ID Card") if isinstance(res, dict) else "ID Card"
+            _tg_send_text(
+                bot_tok,
+                chat_id,
+                f"✅ 4 ID Card PNGs sent! ({disp_n})\n• Color Normal\n• Normal Grayscale\n• A4 Mirrored Color\n• Grayscale A4 Mirrored",
+            )
+    except Exception as exc:
+        err_detail = str(getattr(exc, "detail", None) or exc)[:180]
+        _tg_update_or_send(
+            bot_tok,
+            chat_id,
+            mid,
+            f"⚠️ Could not generate ID Card PNGs ({err_detail}). Your balance was not charged — please try again.",
+        )
+        _post_supabase_callback(cb_url, {
+            "action": "botPackFailed",
+            "jobId": job_id,
+            "chatId": chat_id,
+            "botId": bot_tok.split(":", 1)[0] if ":" in bot_tok else "",
+            "sig": _sign_callback_payload(bot_tok, job_id, chat_id, False),
+            "statusMsgId": mid,
+            "error": err_detail,
+            "flow": str(job.get("flow") or "pdf"),
+        })
+    finally:
+        job["pdf_bytes"] = None
+        gc.collect()
+
+
+@app.post("/api/render-card-pack-async", status_code=202)
+def api_render_card_pack_async(
+    tg_bot_token: str = Form(...),
+    tg_chat_id: str = Form(...),
+    tg_file_id: str = Form(""),
+    file: Optional[UploadFile] = File(None),
+    filename: str = Form("Fayda.pdf"),
+    template: str = Form("1"),
+    target_mb: float = Form(0.0),
+    base_name: str = Form(""),
+    caption_prefix: str = Form(""),
+    status_msg_id: int = Form(0),
+    callback_url: str = Form(""),
+    rate: float = Form(10.0),
+    fcn: str = Form(""),
+    flow: str = Form("pdf"),
+):
+    """Accepts either tg_file_id OR an uploaded PDF file, starts a daemon worker thread,
+    and returns 202 Accepted immediately (<50ms) so Supabase Edge Function never times out."""
+    bot_tok = tg_bot_token.strip()
+    chat_id = tg_chat_id.strip()
+    if not bot_tok or not chat_id:
+        raise HTTPException(status_code=400, detail="tg_bot_token and tg_chat_id are required")
+
+    pdf_bytes: Optional[bytes] = None
+    if file is not None:
+        pdf_bytes = file.file.read()
+    if not pdf_bytes and not tg_file_id.strip():
+        raise HTTPException(status_code=400, detail="Either tg_file_id or PDF file is required")
+
+    job_id = uuid.uuid4().hex
+    job: Dict[str, object] = {
+        "job_id": job_id,
+        "tg_bot_token": bot_tok,
+        "tg_chat_id": chat_id,
+        "tg_file_id": tg_file_id.strip(),
+        "pdf_bytes": pdf_bytes,
+        "filename": filename or "Fayda.pdf",
+        "template": template,
+        "target_mb": float(target_mb or 0.0),
+        "base_name": base_name,
+        "caption_prefix": caption_prefix,
+        "status_msg_id": int(status_msg_id or 0),
+        "callback_url": callback_url.strip(),
+        "rate": float(rate or 10.0),
+        "fcn": fcn.strip(),
+        "flow": flow.strip() or "pdf",
+    }
+    th = threading.Thread(target=_run_async_pack_job, args=(job,), daemon=True)
+    th.start()
+    return {
+        "ok": True,
+        "accepted": True,
+        "version": "2.4.1",
+        "job_id": job_id,
+    }
