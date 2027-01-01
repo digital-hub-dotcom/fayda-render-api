@@ -9,9 +9,12 @@ and graceful near-white portrait cutout fallback.
 """
 import gc
 import io
+import json
 import os
 import re
+import shutil
 import struct
+import subprocess
 import threading
 import time
 import zlib
@@ -34,13 +37,18 @@ try:
 except Exception:
     _PdfReader = None
 
+try:
+    import pdfplumber as _pdfplumber
+except Exception:
+    _pdfplumber = None
+
 MODEL_NAME = os.getenv("REMBG_MODEL", "u2netp").strip() or "u2netp"
 ALPHA_MATTING = os.getenv("ALPHA_MATTING", "0").strip() == "1"
 POST_PROCESS_MASK = os.getenv("POST_PROCESS_MASK", "0").strip() == "1"
 FORCE_REMBG = os.getenv("FORCE_REMBG", "0").strip() == "1"
 HERE = Path(__file__).resolve().parent
 
-app = FastAPI(title="Fayda Render API", version="2.2.4")
+app = FastAPI(title="Fayda Render API", version="2.2.8")
 app.add_middleware(
     CORSMiddleware,
     allow_origins=["*"],
@@ -174,15 +182,28 @@ def _has_ethiopic(text: str) -> bool:
     return any("\u1200" <= ch <= "\u137f" or "\u1380" <= ch <= "\u139f" or "\u2d80" <= ch <= "\u2ddf" for ch in text)
 
 
+def _is_ethiopic_char(ch: str) -> bool:
+    return (
+        ("\u1200" <= ch <= "\u137f")
+        or ("\u1380" <= ch <= "\u139f")
+        or ("\u2d80" <= ch <= "\u2ddf")
+        or ("\uab00" <= ch <= "\uab2f")
+    )
+
+
 def _split_script_runs(text: str) -> List[Tuple[str, bool]]:
-    """Split mixed Amharic | English strings so Ethiopic uses NotoSansEthiopic and Latin uses NotoSans/DejaVu."""
+    """Split mixed Amharic | English strings so ONLY Ethiopic characters use NotoSansEthiopic;
+    all ASCII letters, digits, and punctuation (| : / ( ) - . ,) ALWAYS use the Latin font (prevents tofu boxes)."""
     runs: List[Tuple[str, bool]] = []
     cur = ""
     cur_eth: Optional[bool] = None
     for ch in text:
-        is_eth = ("\u1200" <= ch <= "\u137f")
-        if ch in " |:/-.,()0123456789" and cur_eth is not None:
+        if _is_ethiopic_char(ch):
+            is_eth = True
+        elif ch == " " and cur_eth is not None:
             is_eth = cur_eth
+        else:
+            is_eth = False
         if cur_eth is None:
             cur_eth = is_eth
             cur = ch
@@ -420,9 +441,63 @@ def _make_sn(fan_digits: str) -> str:
     return str(10000000 + (h % 89999999))
 
 
+_DEMO_FANS = {"0000111122223333", "0000000000000000", "1111222233334444"}
+_DEMO_FINS = {"000011112222", "000000000000"}
+_DEMO_PHONES = {"0911223344", "0900000000"}
+_DEMO_DATES = {"12/05/1988", "1995/Sep/12", "1995/09/12", "1988/05/12"}
+
+_DISCLAIMER_RE = re.compile(
+    r"valid\s+forms|legal\s+identity|printed\s+copy|digital\s+copy|fayda\s+digital|"
+    r"residents|service\s+providers|fraud|protect\s+themselves|scanning\s+the\s+qr|"
+    r"verify\s+by\s+scanning|disclaimer|if\s+lost|police\s+station|call\s+9779|cardprint|"
+    r"የማንነት\s*መገለጫ|ነዋሪዎች|አገልግሎቶች|አቅራቢዎች|እራሳቸውን|አጭበርባሪ|ማጭበርበር|ድርጊቶች|"
+    r"ለመከላከል|ለመጠበቅ|ከዚህ\s*በታች|ኮድ\s*ስካን|ማረጋገጥ\s*ይችላሉ|ጠፍቶ\s*ካገኛችሁት|"
+    r"ፖሊስ\s*ጣቢያ|ይደውሉ|ይጎብኙ|ፋይዳ\s*ዲጂታል|በተገለጸው\s*መሰረት|ዲጂታል\s*መታወቂያ\s*እና",
+    re.I,
+)
+
+_SKIP_FIELD_RE = re.compile(
+    r"Ethiopian|Digital|ID\s*Card|National|Demographic|Full\s*Name|Date\s*of|Sex|Gender|Phone|Nationality|"
+    r"Self\s*Declared|Address|Region|Zone|Woreda|Subcity|Sub\s*City|FIN|FAN|FCN|SN\b|Disclaimer|If\s*lost|"
+    r"First,\s*Middle|Last\s*Name|Issue\s*Date|Expiry\s*Date|Print\s*Date|QR\s*Code|Sample|"
+    r"የኢትዮጵያ|ዲጂታል|መታወቂያ|ብሔራዊ|ሙሉ\s*ስም|የትውልድ|ጾታ|የሚያበቃበት|የተሰጠበት|ስልክ|ዜግነት|አድራሻ|ፋይዳ|ካርድ|ቁጥር|ክልል|ዞን|ወረዳ|ክፍለ\s*ከተማ",
+    re.I,
+)
+
+
+def _extract_year(date_str: str) -> int:
+    m = re.search(r"\b((?:19|20)\d{2})\b", str(date_str or ""))
+    return int(m.group(1)) if m else 0
+
+
+def _is_valid_name_candidate(ln: str) -> bool:
+    s = str(ln or "").strip()
+    if not s or len(s) < 3 or len(s) > 60:
+        return False
+    if s.endswith((".", "።", ":", ";", "!", "?")) or "/" in s or "|" in s:
+        return False
+    if _DISCLAIMER_RE.search(s) or _SKIP_FIELD_RE.search(s) or re.search(r"\d", s):
+        return False
+    return True
+
+
+def _is_valid_addr_candidate(ln: str) -> bool:
+    s = str(ln or "").strip()
+    if not s or len(s) < 2 or len(s) > 55:
+        return False
+    if s.endswith((".", "።", ";", "!", "?")) or "|" in s:
+        return False
+    if _DISCLAIMER_RE.search(s) or _SKIP_FIELD_RE.search(s) or re.match(r"^[\d\s\-/]+$", s):
+        return False
+    return True
+
+
 def parse_fayda_pdf_text(full_text: str) -> Dict[str, str]:
     txt = str(full_text or "")
-    lines = [re.sub(r"\s+", " ", ln).strip() for ln in txt.splitlines() if ln.strip()]
+    raw_lines = [re.sub(r"\s+", " ", ln).strip() for ln in txt.splitlines() if ln.strip()]
+    # Filter out obvious disclaimer/instruction sentences while keeping a clean copy for scanning
+    clean_lines = [ln for ln in raw_lines if not _DISCLAIMER_RE.search(ln)]
+    lines = clean_lines if clean_lines else raw_lines
     flat = " ".join(lines)
 
     out: Dict[str, str] = {
@@ -450,103 +525,212 @@ def parse_fayda_pdf_text(full_text: str) -> Dict[str, str]:
         "serial_number": "",
     }
 
-    m_fan = re.search(r"\b(\d{4})\s?(\d{4})\s?(\d{4})\s?(\d{4})\b", flat)
-    if m_fan:
-        out["fan_number"] = "".join(m_fan.groups())
+    # 1. FAN (16 digits): scan ALL matches, skip sample/demo FANs like 0000 1111 2222 3333
+    fan_matches = ["".join(m.groups()) for m in re.finditer(r"(?<!\d)(\d{4})[\s\-]?(\d{4})[\s\-]?(\d{4})[\s\-]?(\d{4})(?!\d)", flat)]
+    real_fans = [f for f in fan_matches if f not in _DEMO_FANS]
+    if real_fans:
+        out["fan_number"] = real_fans[-1]
+    elif fan_matches:
+        out["fan_number"] = fan_matches[-1]
 
-    m_fin = re.search(r"\bFIN\s*[:\-]?\s*(\d{4})[\s\-]?(\d{4})[\s\-]?(\d{4})\b", flat, re.I)
-    if not m_fin:
-        m_fin = re.search(r"(?<!\d)(\d{4})[\s\-](\d{4})[\s\-](\d{4})(?!\d)", flat)
-    if m_fin:
-        out["id_number"] = f"{m_fin.group(1)}-{m_fin.group(2)}-{m_fin.group(3)}"
+    # 2. FIN (12 digits): prefer labeled FIN, skip sample/demo FINs like 0000-1111-2222
+    fin_labeled = [f"{m.group(1)}{m.group(2)}{m.group(3)}" for m in re.finditer(r"\bFIN\s*[:\-]?\s*(\d{4})[\s\-]?(\d{4})[\s\-]?(\d{4})(?!\d)", flat, re.I)]
+    fin_unlabeled = [f"{m.group(1)}{m.group(2)}{m.group(3)}" for m in re.finditer(r"(?<!\d)(\d{4})[\s\-](\d{4})[\s\-](\d{4})(?!\d)", flat)]
+    real_fins = [f for f in (fin_labeled + fin_unlabeled) if f not in _DEMO_FINS and f != out["fan_number"][:12]]
+    chosen_fin = real_fins[-1] if real_fins else (fin_labeled[-1] if fin_labeled else (fin_unlabeled[-1] if fin_unlabeled else ""))
+    if len(chosen_fin) == 12:
+        out["id_number"] = f"{chosen_fin[:4]}-{chosen_fin[4:8]}-{chosen_fin[8:12]}"
 
-    m_sn = re.search(r"\bSN\s*[:\-]?\s*(\d{6,12})\b", flat, re.I)
-    if m_sn:
-        out["serial_number"] = m_sn.group(1)
+    # 3. Serial Number (SN)
+    sn_matches = re.findall(r"\bSN\s*[:\-]?\s*(\d{6,12})\b", flat, re.I)
+    if sn_matches:
+        out["serial_number"] = sn_matches[-1]
 
-    m_ph = re.search(r"(?:\+?251|0)([79]\d{8})\b", flat)
-    if m_ph:
-        out["phone_number"] = "0" + m_ph.group(1)
+    # 4. Phone Number: skip sample phone 0911223344 whenever a real phone is present
+    ph_labeled = ["0" + re.sub(r"\D", "", m.group(1))[-9:] for m in re.finditer(r"(?:Phone|ስልክ)[^\d]{0,30}((?:\+?251|0)[79]\d{8})\b", flat, re.I)]
+    ph_all = ["0" + m.group(1) for m in re.finditer(r"(?:\+?251|0)([79]\d{8})\b", flat)]
+    real_ph = [p for p in (ph_labeled + ph_all) if p not in _DEMO_PHONES]
+    if real_ph:
+        out["phone_number"] = real_ph[-1]
+    elif ph_labeled:
+        out["phone_number"] = ph_labeled[-1]
+    elif ph_all:
+        out["phone_number"] = ph_all[-1]
 
-    if re.search(r"\bFemale\b|ሴት", flat, re.I):
-        out["sex"] = "Female"
-        out["sex_am"] = "ሴት"
+    # 5. Sex: scan lines near Sex/ጾታ first, then fallback to last match (avoids demo card gender overriding real gender)
+    sex_hits: List[Tuple[str, str]] = []
+    for ln in lines:
+        if re.search(r"\bFemale\b|ሴት", ln, re.I) and not re.search(r"\bMale\b|ወንድ", ln, re.I):
+            sex_hits.append(("ሴት", "Female"))
+        elif re.search(r"\bMale\b|ወንድ", ln, re.I) and not re.search(r"\bFemale\b|ሴት", ln, re.I):
+            sex_hits.append(("ወንድ", "Male"))
+    if sex_hits:
+        out["sex_am"], out["sex"] = sex_hits[-1]
+    elif re.search(r"\bFemale\b|ሴት", flat, re.I):
+        out["sex_am"], out["sex"] = "ሴት", "Female"
     elif re.search(r"\bMale\b|ወንድ", flat, re.I):
-        out["sex"] = "Male"
-        out["sex_am"] = "ወንድ"
+        out["sex_am"], out["sex"] = "ወንድ", "Male"
 
-    ec_dates = re.findall(r"\b\d{1,2}/\d{1,2}/\d{4}\b|\b20\d{2}/\d{2}/\d{2}\b", flat)
-    gc_dates = re.findall(r"\b(?:19|20)\d{2}/(?:Jan|Feb|Mar|Apr|May|Jun|Jul|Aug|Sep|Oct|Nov|Dec|\d{2})/\d{1,2}\b", flat, re.I)
-    if ec_dates:
-        out["date_of_birth_eth"] = ec_dates[0]
-    if gc_dates:
-        out["date_of_birth"] = _fmt_gc_date(gc_dates[0])
-    for d in ec_dates[1:]:
-        yr_m = re.search(r"(\d{4})", d)
-        yr = int(yr_m.group(1)) if yr_m else 0
-        if not out["expiry_date_eth"] and yr >= 2024 and d != out["date_of_birth_eth"]:
-            out["expiry_date_eth"] = d
-        elif not out["date_of_issue_eth"] and d not in (out["date_of_birth_eth"], out["expiry_date_eth"]):
-            out["date_of_issue_eth"] = d
-    for d in gc_dates[1:]:
-        fd = _fmt_gc_date(d)
-        yr = int(fd[:4]) if fd[:4].isdigit() else 0
-        if not out["expiry_date"] and yr >= 2028 and fd != out["date_of_birth"]:
-            out["expiry_date"] = fd
-        elif not out["date_of_issue"] and fd not in (out["date_of_birth"], out["expiry_date"]):
-            out["date_of_issue"] = fd
+    # 6. Paired EC | GC Dates (prevents sample 12/05/1988 | 1995/Sep/12 and numeric YYYY/MM/DD confusion)
+    d_tok = r"(?:\d{1,2}/\d{1,2}/(?:19|20)\d{2}|(?:19|20)\d{2}/(?:Jan|Feb|Mar|Apr|May|Jun|Jul|Aug|Sep|Oct|Nov|Dec|\d{1,2})/\d{1,2})"
+    pair_re = re.compile(rf"({d_tok})\s*(?:\||-|\s+)\s*({d_tok})", re.I)
 
-    skip_re = re.compile(
-        r"Ethiopian|Digital|ID\s*Card|National|Demographic|Full\s*Name|Date\s*of|Sex|Phone|Nationality|"
-        r"Self\s*Declared|Address|Region|Zone|Woreda|Subcity|FIN|FAN|SN|Disclaimer|If\s*lost|"
-        r"የኢትዮጵያ|ዲጂታል|መታወቂያ|ብሔራዊ|ሙሉ\s*ስም|የትውልድ|ጾታ|የሚያበቃበት|የተሰጠበት|ስልክ|ዜግነት|አድራሻ|ፋይዳ|ካርድ|ቁጥር",
-        re.I,
-    )
-    for i, ln in enumerate(lines):
-        if re.search(r"ሙሉ\s*ስም|Full\s*Name|First,\s*Middle", ln, re.I):
-            for nxt in lines[i + 1 : i + 6]:
-                if skip_re.search(nxt) or re.search(r"\d{4}", nxt):
-                    continue
-                if _has_ethiopic(nxt) and not out["full_name_am"]:
-                    out["full_name_am"] = nxt
-                elif not _has_ethiopic(nxt) and re.match(r"^[A-Za-z][A-Za-z\s'\-\.]{3,}$", nxt) and not out["full_name_en"]:
-                    out["full_name_en"] = nxt
-            break
+    def _classify_pair(a: str, b: str) -> Optional[Tuple[str, str, int]]:
+        ya, yb = _extract_year(a), _extract_year(b)
+        if not ya or not yb:
+            return None
+        diff = abs(yb - ya)
+        if not (6 <= diff <= 9):
+            return None
+        if ya < yb:
+            ec_s, gc_s, gc_y = a, _fmt_gc_date(b), yb
+        else:
+            ec_s, gc_s, gc_y = b, _fmt_gc_date(a), ya
+        return (ec_s, gc_s, gc_y)
+
+    # First check explicitly labeled date pairs
+    labeled_patterns = [
+        ("dob", r"(?:Date\s*of\s*Birth|የትውልድ\s*ቀን|DOB)[^\d]{0,28}"),
+        ("expiry", r"(?:Date\s*of\s*Expiry|የሚያበቃበት\s*ቀን|Expiry)[^\d]{0,28}"),
+        ("issue", r"(?:Date\s*of\s*Issue|የተሰጠበት\s*ቀን|Issue)[^\d]{0,28}"),
+    ]
+    for kind, prefix in labeled_patterns:
+        matches = list(re.finditer(prefix + pair_re.pattern, flat, re.I))
+        for m in reversed(matches):
+            cp = _classify_pair(m.group(1), m.group(2))
+            if cp and cp[0] not in _DEMO_DATES and cp[1] not in _DEMO_DATES:
+                if kind == "dob" and not out["date_of_birth"]:
+                    out["date_of_birth_eth"], out["date_of_birth"] = cp[0], cp[1]
+                elif kind == "expiry" and not out["expiry_date"]:
+                    out["expiry_date_eth"], out["expiry_date"] = cp[0], cp[1]
+                elif kind == "issue" and not out["date_of_issue"]:
+                    out["date_of_issue_eth"], out["date_of_issue"] = cp[0], cp[1]
+                break
+
+    # Collect all real EC/GC pairs across the text and assign by chronological order (DOB <= Issue < Expiry)
+    all_pairs: List[Tuple[str, str, int]] = []
+    seen_p = set()
+    for m in pair_re.finditer(flat):
+        cp = _classify_pair(m.group(1), m.group(2))
+        if not cp:
+            continue
+        if cp[0] in _DEMO_DATES or cp[1] in _DEMO_DATES:
+            continue
+        key_p = (cp[0], cp[1])
+        if key_p not in seen_p:
+            seen_p.add(key_p)
+            all_pairs.append(cp)
+
+    all_pairs.sort(key=lambda item: item[2])
+    if all_pairs:
+        if not out["date_of_birth"]:
+            out["date_of_birth_eth"], out["date_of_birth"] = all_pairs[0][0], all_pairs[0][1]
+        if len(all_pairs) >= 2 and not out["expiry_date"]:
+            # Largest GC year is Expiry (if > DOB year)
+            if all_pairs[-1][1] != out["date_of_birth"]:
+                out["expiry_date_eth"], out["expiry_date"] = all_pairs[-1][0], all_pairs[-1][1]
+        if len(all_pairs) >= 3 and not out["date_of_issue"]:
+            for cp in all_pairs[1:-1]:
+                if cp[1] not in (out["date_of_birth"], out["expiry_date"]):
+                    out["date_of_issue_eth"], out["date_of_issue"] = cp[0], cp[1]
+                    break
+        elif len(all_pairs) == 2 and not out["date_of_issue"]:
+            # If only 2 pairs exist and the larger one is <= 2027, it may be issue date
+            pass
+
+    # Single-date fallback if no pairs were matched (e.g. text-only minimal PDF)
+    if not out["date_of_birth"] or not out["expiry_date"]:
+        all_single = re.findall(d_tok, flat, re.I)
+        gc_only = []
+        ec_only = []
+        for ds in all_single:
+            fds = _fmt_gc_date(ds)
+            if ds in _DEMO_DATES or fds in _DEMO_DATES:
+                continue
+            if re.match(r"^(?:19|20)\d{2}/(?:Jan|Feb|Mar|Apr|May|Jun|Jul|Aug|Sep|Oct|Nov|Dec)/\d{1,2}$", fds, re.I):
+                if fds not in gc_only:
+                    gc_only.append(fds)
+            elif re.match(r"^\d{1,2}/\d{1,2}/(?:19|20)\d{2}$", ds):
+                if ds not in ec_only:
+                    ec_only.append(ds)
+        gc_only.sort(key=_extract_year)
+        ec_only.sort(key=_extract_year)
+        if not out["date_of_birth"] and gc_only:
+            out["date_of_birth"] = gc_only[0]
+        if not out["date_of_birth_eth"] and ec_only:
+            out["date_of_birth_eth"] = ec_only[0]
+        if not out["expiry_date"] and len(gc_only) >= 2 and _extract_year(gc_only[-1]) >= 2028:
+            out["expiry_date"] = gc_only[-1]
+        if not out["date_of_issue"] and len(gc_only) >= 3:
+            out["date_of_issue"] = gc_only[1]
+
+    # 7. Full Name: check ALL occurrences of Full Name / ሙሉ ስም (prefer the LAST/real citizen occurrence!)
+    name_label_indices = [i for i, ln in enumerate(lines) if re.search(r"ሙሉ\s*ስም|Full\s*Name|First,\s*Middle", ln, re.I)]
+    for idx in reversed(name_label_indices):
+        cand_am = ""
+        cand_en = ""
+        for nxt in lines[idx + 1 : idx + 7]:
+            if not _is_valid_name_candidate(nxt):
+                continue
+            if _has_ethiopic(nxt) and not cand_am:
+                cand_am = nxt
+            elif not _has_ethiopic(nxt) and re.match(r"^[A-Za-z][A-Za-z\s'\-]{3,55}$", nxt) and not cand_en:
+                if nxt.lower() not in ("addis ababa", "ethiopia", "ethiopian", "oromia", "amhara", "tigray"):
+                    cand_en = nxt
+        if cand_am or cand_en:
+            if cand_am:
+                out["full_name_am"] = cand_am
+            if cand_en:
+                out["full_name_en"] = cand_en
+            if out["full_name_am"] and out["full_name_en"]:
+                break
 
     if not out["full_name_am"] or not out["full_name_en"]:
-        for ln in lines:
-            if skip_re.search(ln) or re.search(r"\d", ln):
+        for ln in reversed(lines):
+            if not _is_valid_name_candidate(ln):
                 continue
             words = ln.split()
             if _has_ethiopic(ln) and 2 <= len(words) <= 4 and not out["full_name_am"]:
                 out["full_name_am"] = ln
-            elif not _has_ethiopic(ln) and 2 <= len(words) <= 4 and all(re.match(r"^[A-Za-z'\-\.]+$", w) for w in words) and not out["full_name_en"]:
+            elif (
+                not _has_ethiopic(ln)
+                and 2 <= len(words) <= 4
+                and all(re.match(r"^[A-Za-z'\-]+$", w) for w in words)
+                and ln.lower() not in ("addis ababa", "dire dawa", "east shewa", "west shewa")
+                and not out["full_name_en"]
+            ):
                 out["full_name_en"] = ln
 
-    addr_am: List[str] = []
-    addr_en: List[str] = []
-    addr_start = -1
-    for i, ln in enumerate(lines):
-        if re.search(r"አድራሻ|Address|Region|ክልል", ln, re.I):
-            addr_start = i + 1
-            break
-    if addr_start >= 0:
-        for ln in lines[addr_start : addr_start + 14]:
-            if re.search(r"^FIN\b|^SN\b|If\s*lost|ይህ\s*መታወቂያ|Disclaimer", ln, re.I):
+    # 8. Address: check ALL occurrences of Address / አድራሻ (prefer the LAST/real citizen occurrence!)
+    addr_label_indices = [i for i, ln in enumerate(lines) if re.search(r"(?:^|\|\s*)(?:አድራሻ|Address|Region|ክልል)\b", ln, re.I)]
+    for idx in reversed(addr_label_indices):
+        addr_am: List[str] = []
+        addr_en: List[str] = []
+        for ln in lines[idx + 1 : idx + 14]:
+            if re.search(r"^FIN\b|^SN\b|If\s*lost|ይህ\s*መታወቂያ|Disclaimer|legal\s*Identity|ሙሉ\s*ስም|Full\s*Name", ln, re.I):
                 break
-            if skip_re.search(ln) or re.match(r"^[\d\s\-/]+$", ln):
+            if not _is_valid_addr_candidate(ln):
+                continue
+            # Do not accidentally pull the citizen's Full Name into Address
+            if ln in (out["full_name_am"], out["full_name_en"]):
                 continue
             if _has_ethiopic(ln):
-                addr_am.append(ln)
-            elif re.match(r"^[A-Za-z0-9\s\-–—',./]+$", ln):
-                addr_en.append(ln)
-
-    if len(addr_am) >= 1: out["region_am"] = addr_am[0]
-    if len(addr_am) >= 2: out["zone_am"] = addr_am[1]
-    if len(addr_am) >= 3: out["woreda_am"] = addr_am[2]
-    if len(addr_en) >= 1: out["region"] = addr_en[0]
-    if len(addr_en) >= 2: out["zone"] = addr_en[1]
-    if len(addr_en) >= 3: out["woreda"] = addr_en[2]
+                if ln not in addr_am:
+                    addr_am.append(ln)
+            elif re.match(r"^[A-Za-z0-9\s\-–—',]+$", ln):
+                if ln not in addr_en:
+                    addr_en.append(ln)
+        if addr_am or addr_en:
+            # Skip demo-only "Addis Ababa" if another address block exists earlier/later
+            if len(addr_label_indices) > 1 and not addr_am and addr_en == ["Addis Ababa"]:
+                continue
+            if len(addr_am) >= 1: out["region_am"] = addr_am[0]
+            if len(addr_am) >= 2: out["zone_am"] = addr_am[1]
+            if len(addr_am) >= 3: out["woreda_am"] = addr_am[2]
+            if len(addr_en) >= 1: out["region"] = addr_en[0]
+            if len(addr_en) >= 2: out["zone"] = addr_en[1]
+            if len(addr_en) >= 3: out["woreda"] = addr_en[2]
+            break
 
     return out
 
@@ -597,8 +781,38 @@ def _tint_rgba(im_src: Image.Image, target_rgb: Tuple[int, int, int], strength: 
     return Image.merge("RGBA", (nr, ng, nb, a_c))
 
 
+# Exact 1024x644 reference coordinates aligned to Raji Sori Gurmesa.png (1).jpg
+LAYOUT_BOXES_NORM1000: Dict[str, Dict[str, List[int]]] = {
+    "front": {
+        "flag": [60, 28, 200, 145],
+        "date_of_issue": [5, 160, 48, 860],
+        "title": [220, 45, 730, 155],
+        "national_id_logo": [720, 25, 965, 155],
+        "portrait_main": [55, 185, 365, 895],
+        "full_name": [388, 230, 895, 385],
+        "date_of_birth": [388, 395, 800, 495],
+        "sex": [388, 500, 700, 595],
+        "date_of_expiry": [388, 610, 800, 705],
+        "star_watermark": [625, 245, 930, 725],
+        "fayda_wordmark": [770, 585, 930, 690],
+        "portrait_mini": [800, 700, 900, 895],
+        "fan_box": [388, 725, 710, 900],
+    },
+    "back": {
+        "phone_number": [52, 95, 435, 200],
+        "nationality": [52, 205, 435, 330],
+        "address": [52, 340, 435, 775],
+        "qr_box": [438, 42, 945, 855],
+        "fin_box": [52, 790, 340, 855],
+        "legal_notice": [52, 885, 740, 955],
+        "sn_box": [745, 870, 945, 945],
+    },
+}
+
+
 def _get_baked_base_canvases(template_id: str) -> Tuple[Image.Image, Image.Image]:
-    """Build & cache static front (RGBA) and back (RGB) templates once at startup for ~1ms per-request copies."""
+    """Build & cache static front (RGBA) and back (RGB) graphics, emblems, boxes, and headers once at startup.
+    All field labels and values are drawn dynamically from the validated JSON payload."""
     key = "2" if str(template_id).strip() == "2" else "1"
     cached = _base_canvas_cache.get(key)
     if cached is not None:
@@ -611,9 +825,7 @@ def _get_baked_base_canvases(template_id: str) -> Tuple[Image.Image, Image.Image
     is_tpl2 = key == "2"
 
     INK = (11, 15, 20, 255)
-    OLIVE = (142, 159, 110, 255) if is_tpl2 else (91, 88, 34, 255)
     TEAL = (15, 95, 107, 255) if is_tpl2 else (11, 79, 100, 255)
-    lbl_bold = not is_tpl2
 
     front_bg = _load_asset("template_1_front_clean.jpg")
     back_bg = _load_asset("template_1_back_clean.jpg")
@@ -653,34 +865,19 @@ def _get_baked_base_canvases(template_id: str) -> Tuple[Image.Image, Image.Image
         fw_im = fw_src.resize((int(round(sx(156))), int(round(sy(62)))), Image.Resampling.LANCZOS)
         front.alpha_composite(fw_im, (int(round(sx(791))), int(round(sy(382)))))
 
-    # Static front headers, field labels & FAN barcode white card box
+    # Static front card title headers & white FAN barcode card box
     df = ImageDraw.Draw(front)
     draw_text_fit(df, "ብሔራዊ መታወቂያ", sx(884), sy(50), sy(17.5), TEAL, bold=True, align="center", max_w=sx(166))
     draw_text_fit(df, "National ID", sx(884), sy(76), sy(21.5), TEAL, bold=True, align="center", max_w=sx(166))
     draw_text_fit(df, "የኢትዮጵያ ዲጂታል መታወቂያ ካርድ", sx(476), sy(54), sy(24), INK, bold=True, align="center", max_w=sx(520))
     draw_text_fit(df, "Ethiopian Digital ID Card", sx(476), sy(87), sy(26), INK, bold=True, align="center", max_w=sx(520))
-    draw_text_fit(df, "ሙሉ ስም | Full Name", sx(398), sy(152), sy(20), OLIVE, bold=lbl_bold, max_w=sx(520))
-    draw_text_fit(df, "የትውልድ ቀን | Date of Birth", sx(398), sy(258), sy(20), OLIVE, bold=lbl_bold, max_w=sx(420))
-    draw_text_fit(df, "ጾታ | Sex", sx(398), sy(326), sy(20), OLIVE, bold=lbl_bold, max_w=sx(320))
-    draw_text_fit(df, "የሚያበቃበት ቀን | Date of Expiry", sx(398), sy(397), sy(20), OLIVE, bold=lbl_bold, max_w=sx(420))
-    draw_text_fit(df, "ካርድ", sx(397), sy(501), sy(21), OLIVE, bold=True, max_w=sx(46))
-    draw_text_fit(df, "ቁጥር", sx(397), sy(529), sy(21), OLIVE, bold=True, max_w=sx(46))
-    draw_text_fit(df, "FAN", sx(397), sy(557), sy(21), OLIVE, bold=True, max_w=sx(46))
     df.rounded_rectangle([int(round(sx(450))), int(round(sy(469))), int(round(sx(450 + 269))), int(round(sy(469 + 107)))], radius=int(round(sx(10))), fill=(255, 255, 255, 255))
 
-    # Static back labels, QR box, FIN box, legal notice & SN box (baked straight into RGB)
+    # Static back white boxes & legal notice (field labels are drawn from JSON)
     back_rgb = back.convert("RGB")
     db = ImageDraw.Draw(back_rgb)
-    INK_RGB = (11, 15, 20)
-    OLIVE_RGB = OLIVE[:3]
-    draw_text_fit(db, "ስልክ | Phone Number", sx(55), sy(66), sy(21), OLIVE_RGB, bold=lbl_bold, max_w=sx(384))
-    draw_text_fit(db, "ዜግነት | Nationality", sx(55), sy(134), sy(21), OLIVE_RGB, bold=lbl_bold, max_w=sx(384))
-    draw_text_fit(db, "(በተገለጸው መሰረት | Self Declared)", sx(55), sy(155), sy(15.5), OLIVE_RGB, bold=lbl_bold, max_w=sx(384))
     db.rounded_rectangle([int(round(sx(448))), int(round(sy(29))), int(round(sx(448 + 513))), int(round(sy(29 + 514)))], radius=int(round(sx(12))), fill=(255, 255, 255))
-    draw_text_fit(db, "አድራሻ | Address", sx(55), sy(224), sy(21), OLIVE_RGB, bold=lbl_bold, max_w=sx(384))
     db.rounded_rectangle([int(round(sx(55))), int(round(sy(510))), int(round(sx(55 + 289))), int(round(sy(510 + 37)))], radius=int(round(sx(7))), fill=(255, 255, 255))
-    draw_text_fit(db, "ፋይዳ", sx(82), sy(524), sy(10), INK_RGB, bold=True, align="center", max_w=sx(48))
-    draw_text_fit(db, "ልዩ ቁጥር", sx(82), sy(537), sy(10), INK_RGB, bold=True, align="center", max_w=sx(48))
     db.line([int(round(sx(110))), int(round(sy(515))), int(round(sx(110))), int(round(sy(542)))], fill=(136, 136, 136), width=max(2, int(round(S * 1.5))))
     draw_text_fit(
         db,
@@ -693,10 +890,18 @@ def _get_baked_base_canvases(template_id: str) -> Tuple[Image.Image, Image.Image
         sx(55), sy(597), sy(12.2), (17, 24, 39), bold=True, max_w=sx(692),
     )
     db.rounded_rectangle([int(round(sx(764))), int(round(sy(564))), int(round(sx(764 + 200))), int(round(sy(564 + 36)))], radius=int(round(sx(7))), fill=(255, 255, 255))
-    draw_text_fit(db, "SN :", sx(778), sy(588), sy(17), OLIVE_RGB, bold=True, max_w=sx(42))
 
     _base_canvas_cache[key] = (front, back_rgb)
     return front, back_rgb
+
+
+def _fmt_lbl(labels: Dict[str, Dict[str, str]], key: str, default_am: str, default_en: str) -> str:
+    entry = labels.get(key) if isinstance(labels, dict) else None
+    am = str((entry or {}).get("am") or default_am).strip()
+    en = str((entry or {}).get("en") or default_en).strip()
+    if am and en:
+        return f"{am} | {en}"
+    return am or en
 
 
 def render_id_card_pair(
@@ -706,6 +911,7 @@ def render_id_card_pair(
     template_id: str = "1",
     mode: str = "color",
     return_meta: bool = False,
+    labels: Optional[Dict[str, Dict[str, str]]] = None,
 ):
     S = CARD_SCALE
     CW, CH, GAP = int(round(1024 * S)), int(round(644 * S)), int(round(64 * S))
@@ -716,6 +922,9 @@ def render_id_card_pair(
     INK = (11, 15, 20, 255)
     INK_RGB = (11, 15, 20)
     OLIVE = (142, 159, 110, 255) if is_tpl2 else (91, 88, 34, 255)
+    OLIVE_RGB = OLIVE[:3]
+    lbl_bold = not is_tpl2
+    lbls = labels or {}
 
     front_base, back_base = _get_baked_base_canvases(template_id)
     front = front_base.copy()
@@ -723,12 +932,16 @@ def render_id_card_pair(
     df = ImageDraw.Draw(front)
     db = ImageDraw.Draw(back)
 
+    # Vertical Date of Issue strip (both label & value from JSON)
+    iss_entry = lbls.get("date_of_issue") if isinstance(lbls, dict) else None
+    iss_am_lbl = str((iss_entry or {}).get("am") or "የተሰጠበት ቀን").rstrip(":") + ":"
+    iss_en_lbl = str((iss_entry or {}).get("en") or "Date of issue").rstrip(":") + ":"
     if fields.get("date_of_issue_eth") or fields.get("date_of_issue"):
         v_strip = Image.new("RGBA", (int(round(sy(560))), int(round(sx(48)))), (0, 0, 0, 0))
         dv = ImageDraw.Draw(v_strip)
-        draw_text_fit(dv, "የተሰጠበት ቀን:", 4, int(round(sx(34))), sy(17.5), OLIVE, bold=True)
+        draw_text_fit(dv, iss_am_lbl, 4, int(round(sx(34))), sy(17.5), OLIVE, bold=True)
         draw_text_fit(dv, fields.get("date_of_issue_eth", ""), sx(126), int(round(sx(34))), sy(17.5), INK, bold=True)
-        draw_text_fit(dv, "Date of issue:", sx(280), int(round(sx(34))), sy(17.5), OLIVE, bold=True)
+        draw_text_fit(dv, iss_en_lbl, sx(280), int(round(sx(34))), sy(17.5), OLIVE, bold=True)
         draw_text_fit(dv, fields.get("date_of_issue", ""), sx(426), int(round(sx(34))), sy(17.5), INK, bold=True)
         v_rot = v_strip.rotate(90, expand=True)
         front.alpha_composite(v_rot, (int(round(sx(5))), int(round(sy(22)))))
@@ -755,23 +968,43 @@ def render_id_card_pair(
         paste_contain(front, p_cut, int(round(sx(822))), int(round(sy(454))), int(round(sx(98))), int(round(sy(122))))
     cutout_ms = int((time.perf_counter() - t_cut0) * 1000)
 
-    # Dynamic FRONT fields
+    # FRONT: Labels + Values rendered from JSON at exact 1024x644 reference positions
+    draw_text_fit(df, _fmt_lbl(lbls, "full_name", "ሙሉ ስም", "Full Name"), sx(398), sy(152), sy(20), OLIVE, bold=lbl_bold, max_w=sx(520))
     draw_text_fit(df, fields.get("full_name_am", ""), sx(398), sy(187), sy(25), INK, bold=True, max_w=sx(520))
     draw_text_fit(df, fields.get("full_name_en", ""), sx(398), sy(222), sy(26), INK, bold=True, max_w=sx(520))
+
+    draw_text_fit(df, _fmt_lbl(lbls, "date_of_birth", "የትውልድ ቀን", "Date of Birth"), sx(398), sy(258), sy(20), OLIVE, bold=lbl_bold, max_w=sx(420))
     dob_txt = " | ".join([x for x in [fields.get("date_of_birth_eth", ""), fields.get("date_of_birth", "")] if x])
     draw_text_fit(df, dob_txt, sx(398), sy(293), sy(25.5), INK, bold=True, max_w=sx(420))
+
+    draw_text_fit(df, _fmt_lbl(lbls, "sex", "ጾታ", "Sex"), sx(398), sy(326), sy(20), OLIVE, bold=lbl_bold, max_w=sx(320))
     sex_txt = " | ".join([x for x in [fields.get("sex_am", ""), fields.get("sex", "")] if x])
     draw_text_fit(df, sex_txt, sx(398), sy(359), sy(26), INK, bold=True, max_w=sx(320))
+
+    draw_text_fit(df, _fmt_lbl(lbls, "date_of_expiry", "የሚያበቃበት ቀን", "Date of Expiry"), sx(398), sy(397), sy(20), OLIVE, bold=lbl_bold, max_w=sx(420))
     exp_txt = " | ".join([x for x in [fields.get("expiry_date_eth", ""), fields.get("expiry_date", "")] if x])
     draw_text_fit(df, exp_txt, sx(398), sy(430), sy(25.5), INK, bold=True, max_w=sx(420))
+
+    fan_lbl_entry = lbls.get("fan_number") if isinstance(lbls, dict) else None
+    fan_am_parts = str((fan_lbl_entry or {}).get("am") or "ካርድ ቁጥር").split()
+    draw_text_fit(df, fan_am_parts[0] if len(fan_am_parts) >= 1 else "ካርድ", sx(397), sy(501), sy(21), OLIVE, bold=True, max_w=sx(46))
+    draw_text_fit(df, fan_am_parts[1] if len(fan_am_parts) >= 2 else "ቁጥር", sx(397), sy(529), sy(21), OLIVE, bold=True, max_w=sx(46))
+    draw_text_fit(df, str((fan_lbl_entry or {}).get("en") or "FAN"), sx(397), sy(557), sy(21), OLIVE, bold=True, max_w=sx(46))
 
     fan_raw = re.sub(r"\D", "", fields.get("fan_number", "")) or "0000000000000000"
     fan_disp = " ".join(fan_raw[i : i + 4] for i in range(0, len(fan_raw), 4))
     draw_text_fit(df, fan_disp, sx(450 + 134.5), sy(494), sy(21), INK, bold=True, align="center", max_w=sx(248))
     draw_code128b(df, fan_raw, int(round(sx(462))), int(round(sy(504))), int(round(sx(246))), int(round(sy(62))), fill=INK)
 
-    # Dynamic BACK fields
+    # BACK: Labels + Values rendered from JSON at exact 1024x644 reference positions
+    draw_text_fit(db, _fmt_lbl(lbls, "phone_number", "ስልክ", "Phone Number"), sx(55), sy(66), sy(21), OLIVE_RGB, bold=lbl_bold, max_w=sx(384))
     draw_text_fit(db, fields.get("phone_number", ""), sx(55), sy(100), sy(29), INK_RGB, bold=True, max_w=sx(384))
+
+    nat_entry = lbls.get("nationality") if isinstance(lbls, dict) else None
+    nat_sub_am = str((nat_entry or {}).get("sub_am") or "በተገለጸው መሰረት").strip()
+    nat_sub_en = str((nat_entry or {}).get("sub_en") or "Self Declared").strip()
+    draw_text_fit(db, _fmt_lbl(lbls, "nationality", "ዜግነት", "Nationality"), sx(55), sy(134), sy(21), OLIVE_RGB, bold=lbl_bold, max_w=sx(384))
+    draw_text_fit(db, f"({nat_sub_am} | {nat_sub_en})", sx(55), sy(155), sy(15.5), OLIVE_RGB, bold=lbl_bold, max_w=sx(384))
     nat_txt = f"{fields.get('nationality_am', 'ኢትዮጵያዊ')} | {fields.get('nationality', 'Ethiopian')}"
     draw_text_fit(db, nat_txt, sx(55), sy(187), sy(27), INK_RGB, bold=True, max_w=sx(384))
 
@@ -789,6 +1022,7 @@ def render_id_card_pair(
         except Exception:
             pass
 
+    draw_text_fit(db, _fmt_lbl(lbls, "address", "አድራሻ", "Address"), sx(55), sy(224), sy(21), OLIVE_RGB, bold=lbl_bold, max_w=sx(384))
     addr_pairs = [
         (fields.get("region_am", ""), fields.get("region", "")),
         (fields.get("zone_am", ""), fields.get("zone", "")),
@@ -810,10 +1044,20 @@ def render_id_card_pair(
         if am_v or en_v:
             cur_y += 14.0
 
+    fin_entry = lbls.get("fin_number") if isinstance(lbls, dict) else None
+    fin_am_full = str((fin_entry or {}).get("am") or "ፋይዳ ልዩ ቁጥር").strip()
+    fin_am_top = fin_am_full.split()[0] if fin_am_full else "ፋይዳ"
+    fin_am_bot = " ".join(fin_am_full.split()[1:]) if len(fin_am_full.split()) > 1 else "ልዩ ቁጥር"
+    fin_en_lbl = str((fin_entry or {}).get("en") or "FIN").strip()
+    draw_text_fit(db, fin_am_top, sx(82), sy(524), sy(10), INK_RGB, bold=True, align="center", max_w=sx(48))
+    draw_text_fit(db, fin_am_bot, sx(82), sy(537), sy(10), INK_RGB, bold=True, align="center", max_w=sx(48))
     fin_digits = re.sub(r"\D", "", fields.get("id_number", ""))
     fin_disp = f"{fin_digits[:4]}-{fin_digits[4:8]}-{fin_digits[8:12]}" if len(fin_digits) == 12 else fields.get("id_number", "")
-    draw_text_fit(db, f"FIN {fin_disp}".strip(), sx(118), sy(536), sy(22), INK_RGB, bold=True, max_w=sx(218))
+    draw_text_fit(db, f"{fin_en_lbl} {fin_disp}".strip(), sx(118), sy(536), sy(22), INK_RGB, bold=True, max_w=sx(218))
 
+    sn_entry = lbls.get("serial_number") if isinstance(lbls, dict) else None
+    sn_en_lbl = str((sn_entry or {}).get("en") or "SN").strip()
+    draw_text_fit(db, f"{sn_en_lbl} :", sx(778), sy(588), sy(17), OLIVE_RGB, bold=True, max_w=sx(42))
     sn_val = fields.get("serial_number") or _make_sn(fan_raw)
     draw_text_fit(db, sn_val, sx(816), sy(589), sy(22), INK_RGB, bold=True, max_w=sx(140))
 
@@ -848,7 +1092,7 @@ def health():
     return {
         "ok": True,
         "service": "fayda-render-api",
-        "version": "2.2.4",
+        "version": "2.2.8",
         "model": MODEL_NAME,
         "alpha_matting": ALPHA_MATTING,
         "post_process_mask": POST_PROCESS_MASK,
@@ -857,6 +1101,8 @@ def health():
         "ethiopic_font": bool(fonts.get("am_bold") or fonts.get("am_reg")),
         "cached_templates": sorted(_base_canvas_cache.keys()),
         "scipy_fast_cutout": _scipy_bin_prop is not None,
+        "pdfplumber_enabled": _pdfplumber is not None,
+        "tesseract_enabled": bool(shutil.which("tesseract")),
     }
 
 
@@ -886,12 +1132,798 @@ async def api_remove(file: UploadFile = File(...), background_tasks: BackgroundT
         raise HTTPException(status_code=500, detail=str(exc)) from exc
 
 
+# ---------------------------------------------------------------------------
+# Strict JSON Extraction Schema & Coordinate-Aware PDF Reader (v2.2.7)
+# ---------------------------------------------------------------------------
+CARD_FIELD_LABELS: Dict[str, Dict[str, str]] = {
+    "full_name": {"am": "ሙሉ ስም", "en": "Full Name"},
+    "date_of_birth": {"am": "የትውልድ ቀን", "en": "Date of Birth"},
+    "sex": {"am": "ጾታ", "en": "Sex"},
+    "date_of_expiry": {"am": "የሚያበቃበት ቀን", "en": "Date of Expiry"},
+    "date_of_issue": {"am": "የተሰጠበት ቀን", "en": "Date of issue"},
+    "fan_number": {"am": "ካርድ ቁጥር", "en": "FAN"},
+    "phone_number": {"am": "ስልክ", "en": "Phone Number"},
+    "nationality": {
+        "am": "ዜግነት",
+        "en": "Nationality",
+        "sub_am": "በተገለጸው መሰረት",
+        "sub_en": "Self Declared",
+    },
+    "address": {"am": "አድራሻ", "en": "Address"},
+    "fin_number": {"am": "ፋይዳ ልዩ ቁጥር", "en": "FIN"},
+    "serial_number": {"am": "SN", "en": "SN"},
+}
+
+
+def build_empty_card_json(template_id: str = "1", mode: str = "color") -> Dict[str, object]:
+    return {
+        "schema_version": "fayda-card-json-v1",
+        "template_id": "2" if str(template_id).strip() == "2" else "1",
+        "mode": "bw" if str(mode).strip().lower() == "bw" else "color",
+        "coordinate_space": {
+            "width": 1024,
+            "height": 644,
+            "origin": "top-left",
+            "scale": CARD_SCALE,
+        },
+        "layout_boxes_norm1000": LAYOUT_BOXES_NORM1000,
+        "page_size_pt": {"width": 0.0, "height": 0.0},
+        "labels": {k: dict(v) for k, v in CARD_FIELD_LABELS.items()},
+        "values": {
+            "full_name_am": "",
+            "full_name_en": "",
+            "date_of_birth_eth": "",
+            "date_of_birth": "",
+            "sex_am": "",
+            "sex": "",
+            "expiry_date_eth": "",
+            "expiry_date": "",
+            "date_of_issue_eth": "",
+            "date_of_issue": "",
+            "fan_number": "",
+            "phone_number": "",
+            "nationality_am": "ኢትዮጵያዊ",
+            "nationality": "Ethiopian",
+            "region_am": "",
+            "region": "",
+            "zone_am": "",
+            "zone": "",
+            "woreda_am": "",
+            "woreda": "",
+            "id_number": "",
+            "serial_number": "",
+        },
+        "media": {
+            "portrait_present": False,
+            "qr_present": False,
+            "source_type": "text_pdf",
+        },
+        "validation": {
+            "missing_fields": [],
+            "warnings": [],
+        },
+    }
+
+
+def _collect_pdf_spans_with_coords(page) -> Tuple[str, float, float, List[Dict[str, object]]]:
+    med = getattr(page, "mediabox", None)
+    pw = float(getattr(med, "width", 595.0) or 595.0)
+    ph = float(getattr(med, "height", 842.0) or 842.0)
+    spans: List[Dict[str, object]] = []
+
+    def _visitor(text: str, _cm, tm, _font_dict, _font_size):
+        t = re.sub(r"\s+", " ", str(text or "")).strip()
+        if not t:
+            return
+        x = float(tm[4]) if tm and len(tm) >= 6 else 0.0
+        y = float(tm[5]) if tm and len(tm) >= 6 else 0.0
+        spans.append({"text": t, "x": x, "y": y})
+
+    try:
+        txt = page.extract_text(visitor_text=_visitor) or ""
+    except Exception:
+        txt = page.extract_text() or ""
+
+    spans.sort(key=lambda s: (-round(float(s["y"]) / 4.0), float(s["x"])))
+    return txt, pw, ph, spans
+
+
+def _is_efayda_card_image(img: Image.Image) -> bool:
+    """Detect an already-rendered wide side-by-side eFayda card sheet (~2.35x to 3.85x aspect ratio)."""
+    w, h = img.size
+    if w < 900 or h < 280:
+        return False
+    ratio = w / max(1.0, float(h))
+    return 2.35 <= ratio <= 3.85
+
+
+def _is_qr_code_image(img: Image.Image) -> bool:
+    """Detect a crisp black-and-white square QR matrix (prevents misclassifying logos or portraits as QR)."""
+    w, h = img.size
+    if w < 120 or h < 120:
+        return False
+    ratio = w / max(1.0, float(h))
+    if not (0.88 <= ratio <= 1.14):
+        return False
+    small = img.convert("RGB").resize((64, 64), Image.Resampling.NEAREST)
+    arr = np.asarray(small, dtype=np.int16)
+    ch_span = arr.max(axis=2) - arr.min(axis=2)
+    lum = arr.mean(axis=2)
+    bw_ratio = float(((ch_span < 35) & ((lum < 65) | (lum > 195))).mean())
+    dark_ratio = float(((ch_span < 35) & (lum < 65)).mean())
+    light_ratio = float(((ch_span < 35) & (lum > 195)).mean())
+    return bw_ratio >= 0.72 and 0.15 <= dark_ratio <= 0.78 and light_ratio >= 0.18
+
+
+def _is_fayda_mini_card_composite(img: Image.Image) -> bool:
+    """Detect a vertical 'FAYDA DIGITAL COPY' composite mini-card (blue/teal top banner + bottom barcode)
+    so it is NEVER pasted as the citizen's portrait photo."""
+    w, h = img.size
+    if w < 120 or h < 160:
+        return False
+    small = img.convert("RGB").resize((96, 144), Image.Resampling.BILINEAR)
+    arr = np.asarray(small, dtype=np.int16)
+    # 1. Check for blue/teal header banner in the top 18% (R low, B/G elevated)
+    top_band = arr[:26, :, :]
+    blue_teal = ((top_band[:, :, 2] > 95) & (top_band[:, :, 0] < 95) & ((top_band[:, :, 2] - top_band[:, :, 0]) > 25)).mean()
+    # 2. Check for white barcode box with strong horizontal transitions in the bottom 22%
+    bot_band = arr[112:, 8:88, :].mean(axis=2)
+    white_bot = float((bot_band > 215).mean())
+    dark_bot = float((bot_band < 85).mean())
+    horiz_edges = float((np.abs(np.diff(bot_band, axis=1)) > 55).mean())
+    if float(blue_teal) >= 0.08 and (white_bot >= 0.35 or horiz_edges >= 0.08):
+        return True
+    if white_bot >= 0.45 and dark_bot >= 0.08 and horiz_edges >= 0.12:
+        return True
+    return False
+
+
+def _crop_portrait_from_mini_card(img: Image.Image) -> Image.Image:
+    """Last-resort fallback: if a PDF embeds ONLY the vertical FAYDA DIGITAL COPY card without a raw photo,
+    crop the centered face/portrait window cleanly out of it."""
+    w, h = img.size
+    return img.crop((int(w * 0.22), int(h * 0.17), int(w * 0.78), int(h * 0.52)))
+
+
+def classify_pdf_images(
+    extracted_imgs: List[Image.Image],
+) -> Tuple[Optional[Image.Image], Optional[Image.Image], Optional[Image.Image]]:
+    """Classify PDF images into (sheet_img, portrait_img, qr_img), rejecting FAYDA DIGITAL COPY mini-cards."""
+    sheet_img: Optional[Image.Image] = None
+    qr_img: Optional[Image.Image] = None
+    raw_portraits: List[Image.Image] = []
+    mini_cards: List[Image.Image] = []
+
+    for im in extracted_imgs:
+        w, h = im.size
+        if w < 60 or h < 60:
+            continue
+        if _is_efayda_card_image(im):
+            if sheet_img is None or w * h > sheet_img.size[0] * sheet_img.size[1]:
+                sheet_img = im
+            continue
+        if _is_qr_code_image(im):
+            if qr_img is None or w * h > qr_img.size[0] * qr_img.size[1]:
+                qr_img = im
+            continue
+        ratio = w / max(1.0, float(h))
+        if 0.50 <= ratio <= 1.05 and h >= 110:
+            if _is_fayda_mini_card_composite(im):
+                mini_cards.append(im)
+            else:
+                raw_portraits.append(im)
+
+    portrait_img: Optional[Image.Image] = None
+    if raw_portraits:
+        # Prefer genuine passport-ratio photos (~0.70–0.86) with highest resolution
+        def _score(im: Image.Image) -> float:
+            w, h = im.size
+            r = w / max(1.0, float(h))
+            aspect_penalty = abs(r - 0.78) * 1.5
+            return (w * h) / (1.0 + aspect_penalty)
+
+        portrait_img = max(raw_portraits, key=_score)
+    elif mini_cards:
+        best_mini = max(mini_cards, key=lambda im: im.size[0] * im.size[1])
+        portrait_img = _crop_portrait_from_mini_card(best_mini)
+
+    return sheet_img, portrait_img, qr_img
+
+
+# ---------------------------------------------------------------------------
+# Official eFayda A4 PDF Extractor (v2.2.8):
+#   1) Strips FAYDA_LOCK_V1 1pt anti-scraping decoy layer via char size >= 3.0
+#   2) Reads exact A4 demographic boxes (595.28 x 841.89 pt, normalized 0..1)
+#   3) Extracts top-level XObjects directly (/Im1 portrait, /Im2 QR, /fzImg0, /fzImg1)
+#   4) Runs fast targeted Tesseract OCR (~120 ms) on 3 exact clean crops of fzImg0/fzImg1:
+#        - fzImg0_expiry: (0.115, 0.768, 0.560, 0.804) -> DD/MM/YYYY | YYYY/MM/DD
+#        - fzImg0_issue:  (0.875, 0.175, 0.938, 0.505) rotated -90 deg CW -> YYYY/MM/DD | YYYY/Mon/DD
+#        - fzImg1_fin:    (0.580, 0.648, 0.925, 0.688) -> FIN #### #### ####
+# ---------------------------------------------------------------------------
+EFAYDA_A4_ZONES_NORM: Dict[str, Tuple[float, float, float, float]] = {
+    "fcn":         (0.080, 0.264, 0.275, 0.292),
+    "full_name":   (0.272, 0.256, 0.610, 0.294),
+    "dob":         (0.088, 0.330, 0.332, 0.362),
+    "sex":         (0.088, 0.371, 0.332, 0.402),
+    "nationality": (0.088, 0.409, 0.332, 0.440),
+    "phone":       (0.088, 0.448, 0.332, 0.474),
+    "region":      (0.334, 0.330, 0.610, 0.362),
+    "zone":        (0.334, 0.371, 0.610, 0.402),
+    "woreda":      (0.334, 0.409, 0.610, 0.440),
+}
+
+EFAYDA_MINI_CARD_OCR_BOXES: Dict[str, Tuple[float, float, float, float]] = {
+    "fzImg0_expiry": (0.115, 0.768, 0.560, 0.804),
+    "fzImg0_issue":  (0.875, 0.175, 0.938, 0.505),  # rotated -90 deg (CW)
+    "fzImg1_fin":    (0.580, 0.648, 0.925, 0.688),
+}
+
+
+def _decode_pdf_xobject_image(obj) -> Optional[Image.Image]:
+    try:
+        filt = obj.get("/Filter")
+        if isinstance(filt, list) and filt:
+            filt_name = str(filt[0])
+        else:
+            filt_name = str(filt or "")
+        w = int(obj.get("/Width") or 0)
+        h = int(obj.get("/Height") or 0)
+        if w <= 0 or h <= 0:
+            return None
+        data = obj.get_data()
+        if "DCTDecode" in filt_name or "JPXDecode" in filt_name:
+            return Image.open(io.BytesIO(data)).convert("RGBA")
+        cs = str(obj.get("/ColorSpace") or "")
+        if "RGB" in cs and len(data) >= w * h * 3:
+            return Image.frombytes("RGB", (w, h), data[: w * h * 3]).convert("RGBA")
+        if "Gray" in cs and len(data) >= w * h:
+            return Image.frombytes("L", (w, h), data[: w * h]).convert("RGBA")
+        if len(data) >= w * h * 3:
+            return Image.frombytes("RGB", (w, h), data[: w * h * 3]).convert("RGBA")
+    except Exception:
+        pass
+    return None
+
+
+def extract_pdf_assets_from_bytes(raw_pdf: bytes) -> Dict[str, object]:
+    """Extract clean images directly from PDF XObjects without crashing on mismatched SMasks."""
+    out: Dict[str, object] = {
+        "extracted_imgs": [],
+        "portrait": None,
+        "qr": None,
+        "fz_front": None,
+        "fz_back": None,
+        "sheet": None,
+    }
+    try:
+        reader = _PdfReader(io.BytesIO(raw_pdf)) if _PdfReader is not None else __import__("pypdf").PdfReader(io.BytesIO(raw_pdf))
+    except Exception:
+        return out
+
+    imgs: List[Image.Image] = []
+    named: Dict[str, Image.Image] = {}
+    for page in reader.pages:
+        try:
+            res = page.get("/Resources") or {}
+            xobjs = res.get("/XObject") or {}
+            if hasattr(xobjs, "get_object"):
+                xobjs = xobjs.get_object()
+            for xk, xref in xobjs.items():
+                try:
+                    xobj = xref.get_object()
+                    if str(xobj.get("/Subtype") or "") != "/Image":
+                        continue
+                    im = _decode_pdf_xobject_image(xobj)
+                    if im is not None:
+                        imgs.append(im)
+                        named[str(xk)] = im
+                except Exception:
+                    pass
+        except Exception:
+            pass
+
+        if not imgs:
+            try:
+                for imf in getattr(page, "images", []):
+                    try:
+                        imgs.append(Image.open(io.BytesIO(imf.data)).convert("RGBA"))
+                    except Exception:
+                        pass
+            except Exception:
+                pass
+
+    out["extracted_imgs"] = imgs
+    if "/fzImg0" in named and "/fzImg1" in named:
+        out["fz_front"] = named["/fzImg0"]
+        out["fz_back"] = named["/fzImg1"]
+    else:
+        tall_cards = [im for im in imgs if im.size[0] >= 1000 and im.size[1] >= 1600 and _is_fayda_mini_card_composite(im)]
+        if len(tall_cards) >= 2:
+            out["fz_front"] = tall_cards[0]
+            out["fz_back"] = tall_cards[1]
+
+    sheet_img, portrait, qr_img = classify_pdf_images(imgs)
+    if "/Im1" in named and not _is_fayda_mini_card_composite(named["/Im1"]) and not _is_qr_code_image(named["/Im1"]):
+        im1 = named["/Im1"]
+        r1 = im1.size[0] / max(1.0, float(im1.size[1]))
+        if 0.55 <= r1 <= 1.05 and im1.size[1] >= 120:
+            portrait = im1
+    if "/Im2" in named and _is_qr_code_image(named["/Im2"]):
+        qr_img = named["/Im2"]
+
+    out["sheet"] = sheet_img
+    out["portrait"] = portrait
+    out["qr"] = qr_img
+    return out
+
+
+def _ocr_crop_line(crop: Image.Image, whitelist: str = "0123456789/|ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz:- ") -> str:
+    """Run fast single-line Tesseract OCR on a clean thresholded + white-padded crop."""
+    if not shutil.which("tesseract"):
+        return ""
+    try:
+        g = crop.convert("L")
+        arr = np.asarray(g, dtype=np.uint8)
+        bw = np.where(arr < 155, 0, 255).astype(np.uint8)
+        # Add 16px crisp white border so Tesseract never clips edge digits
+        padded = np.pad(bw, ((16, 16), (16, 16)), mode="constant", constant_values=255)
+        prep = Image.fromarray(padded, "L")
+        if prep.size[1] < 80:
+            prep = prep.resize((prep.size[0] * 2, prep.size[1] * 2), Image.Resampling.BILINEAR)
+        buf = io.BytesIO()
+        prep.save(buf, format="PNG")
+        cmd = [
+            "tesseract",
+            "stdin",
+            "stdout",
+            "--psm",
+            "7",
+            "-l",
+            "eng",
+            "-c",
+            f"tessedit_char_whitelist={whitelist}",
+        ]
+        res = subprocess.run(cmd, input=buf.getvalue(), stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, timeout=4)
+        if res.returncode == 0:
+            return re.sub(r"\s+", " ", res.stdout.decode("utf-8", errors="ignore")).strip()
+    except Exception:
+        pass
+    return ""
+
+
+def _extract_mini_card_ocr_fields(fz_front: Optional[Image.Image], fz_back: Optional[Image.Image]) -> Dict[str, str]:
+    """Read Date of Expiry, Date of Issue (from fzImg0), and FIN (from fzImg1) via targeted crop OCR."""
+    found: Dict[str, str] = {}
+    if fz_front is not None:
+        w, h = fz_front.size
+        # 1. Date of Expiry (e.g. 20/04/2027 | 2034/12/29 -> 2027/04/20 | 2034/Dec/29)
+        bx = EFAYDA_MINI_CARD_OCR_BOXES["fzImg0_expiry"]
+        exp_crop = fz_front.crop((int(w * bx[0]), int(h * bx[1]), int(w * bx[2]), int(h * bx[3])))
+        exp_txt = _ocr_crop_line(exp_crop, "0123456789/|ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz ")
+        if exp_txt:
+            m_ec_dmy = re.search(r"\b(\d{1,2})/(\d{1,2})/(20\d{2})\b", exp_txt)
+            all_ymd = re.findall(r"\b(20\d{2}/(?:Jan|Feb|Mar|Apr|May|Jun|Jul|Aug|Sep|Oct|Nov|Dec|\d{1,2})/\d{1,2})\b", exp_txt, re.I)
+            all_ymd.sort(key=_extract_year)
+            if m_ec_dmy:
+                found["expiry_date_eth"] = f"{m_ec_dmy.group(3)}/{int(m_ec_dmy.group(2)):02d}/{int(m_ec_dmy.group(1)):02d}"
+            elif len(all_ymd) >= 2:
+                found["expiry_date_eth"] = all_ymd[0]
+            if all_ymd:
+                found["expiry_date"] = _fmt_gc_date(all_ymd[-1])
+
+        # 2. Date of Issue vertical right strip rotated -90 deg CW (e.g. 2019/04/22 | 2026/Dec/31)
+        bi = EFAYDA_MINI_CARD_OCR_BOXES["fzImg0_issue"]
+        iss_crop = fz_front.crop((int(w * bi[0]), int(h * bi[1]), int(w * bi[2]), int(h * bi[3]))).rotate(-90, expand=True)
+        iss_txt = _ocr_crop_line(iss_crop, "0123456789/|ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz ")
+        if iss_txt:
+            all_d = re.findall(r"\b((?:20\d{2})/(?:Jan|Feb|Mar|Apr|May|Jun|Jul|Aug|Sep|Oct|Nov|Dec|\d{1,2})/\d{1,2}|\d{1,2}/\d{1,2}/20\d{2})\b", iss_txt, re.I)
+            if len(all_d) >= 2:
+                all_d.sort(key=_extract_year)
+                found["date_of_issue_eth"] = all_d[0]
+                found["date_of_issue"] = _fmt_gc_date(all_d[-1])
+            elif len(all_d) == 1:
+                found["date_of_issue"] = _fmt_gc_date(all_d[0])
+
+    if fz_back is not None:
+        w, h = fz_back.size
+        # 3. FIN right of divider line (e.g. FIN 3542 7804 6152 -> 3542-7804-6152)
+        bf = EFAYDA_MINI_CARD_OCR_BOXES["fzImg1_fin"]
+        fin_crop = fz_back.crop((int(w * bf[0]), int(h * bf[1]), int(w * bf[2]), int(h * bf[3])))
+        fin_txt = _ocr_crop_line(fin_crop, "0123456789FIN -")
+        if fin_txt:
+            digits = re.sub(r"\D", "", fin_txt)
+            if len(digits) >= 12:
+                d12 = digits[-12:]
+                if d12 not in _DEMO_FINS:
+                    found["id_number"] = f"{d12[:4]}-{d12[4:8]}-{d12[8:12]}"
+
+    return found
+
+
+def extract_efayda_a4_pdfplumber(raw_pdf: bytes) -> Tuple[Dict[str, str], str, float, float, int, str]:
+    """Extract clean left/middle demographic values from official eFayda A4 PDF using pdfplumber,
+    filtering out all FAYDA_LOCK_V1 decoy characters (size < 3.0 pt)."""
+    vals: Dict[str, str] = {}
+    if _pdfplumber is None:
+        return vals, "", 595.28, 841.89, 0, "pdfplumber not installed"
+
+    try:
+        with _pdfplumber.open(io.BytesIO(raw_pdf)) as pdf:
+            if not pdf.pages:
+                return vals, "", 595.28, 841.89, 0, "empty pdf"
+            page = pdf.pages[0]
+            page_w = float(page.width or 595.28)
+            page_h = float(page.height or 841.89)
+            decoy_count = sum(1 for c in page.chars if float(c.get("size", 0)) < 3.0)
+            clean_page = page.filter(lambda obj: obj.get("object_type") != "char" or float(obj.get("size", 0)) >= 3.0)
+            clean_full_text = clean_page.extract_text() or ""
+
+            def _zone_lines(zone_key: str) -> List[str]:
+                x0f, y0f, x1f, y1f = EFAYDA_A4_ZONES_NORM[zone_key]
+                cropped = clean_page.within_bbox((x0f * page_w, y0f * page_h, x1f * page_w, y1f * page_h))
+                txt_z = cropped.extract_text() or ""
+                return [re.sub(r"\s+", " ", ln).strip() for ln in txt_z.splitlines() if ln.strip()]
+
+            # 1. FCN / FAN
+            fcn_lns = _zone_lines("fcn")
+            m_fcn = re.search(r"(\d{16})", re.sub(r"[^\d]", "", " ".join(fcn_lns)))
+            if m_fcn and m_fcn.group(1) not in _DEMO_FANS:
+                vals["fan_number"] = m_fcn.group(1)
+
+            # 2. Full Name (AM / EN)
+            for ln in _zone_lines("full_name"):
+                if _SKIP_FIELD_RE.search(ln):
+                    continue
+                if _has_ethiopic(ln) and not vals.get("full_name_am"):
+                    vals["full_name_am"] = ln
+                elif not _has_ethiopic(ln) and re.match(r"^[A-Za-z][A-Za-z\s'\-]{2,60}$", ln) and not vals.get("full_name_en"):
+                    vals["full_name_en"] = ln
+
+            # 3. Date of Birth (EC / GC)
+            for ln in _zone_lines("dob"):
+                if re.match(r"^\d{1,2}/\d{1,2}/(?:19|20)\d{2}$", ln) and not vals.get("date_of_birth_eth"):
+                    vals["date_of_birth_eth"] = ln
+                elif re.match(r"^(?:19|20)\d{2}/(?:Jan|Feb|Mar|Apr|May|Jun|Jul|Aug|Sep|Oct|Nov|Dec|\d{1,2})/\d{1,2}$", ln, re.I) and not vals.get("date_of_birth"):
+                    vals["date_of_birth"] = _fmt_gc_date(ln)
+
+            # 4. Sex (AM / EN)
+            for ln in _zone_lines("sex"):
+                if re.search(r"ሴት|Female", ln, re.I):
+                    vals["sex_am"] = "ሴት"
+                    vals["sex"] = "Female"
+                elif re.search(r"ወንድ|Male", ln, re.I):
+                    vals["sex_am"] = "ወንድ"
+                    vals["sex"] = "Male"
+
+            # 5. Nationality (AM / EN)
+            for ln in _zone_lines("nationality"):
+                if _SKIP_FIELD_RE.search(ln):
+                    continue
+                if _has_ethiopic(ln) and not vals.get("nationality_am"):
+                    vals["nationality_am"] = ln
+                elif not _has_ethiopic(ln) and re.match(r"^[A-Za-z\s\-]{3,35}$", ln) and not vals.get("nationality"):
+                    vals["nationality"] = ln
+
+            # 6. Phone Number (never shadow page_h!)
+            ph_txt = " ".join(_zone_lines("phone"))
+            m_ph = re.search(r"(?:\+?251|0)([79]\d{8})", ph_txt)
+            if m_ph:
+                phone_val = "0" + m_ph.group(1)
+                if phone_val not in _DEMO_PHONES:
+                    vals["phone_number"] = phone_val
+
+            # 7. Address: Region, Zone/Subcity, Woreda (AM + EN)
+            for zkey, am_k, en_k in [
+                ("region", "region_am", "region"),
+                ("zone", "zone_am", "zone"),
+                ("woreda", "woreda_am", "woreda"),
+            ]:
+                for ln in _zone_lines(zkey):
+                    if _SKIP_FIELD_RE.search(ln):
+                        continue
+                    if _has_ethiopic(ln) and not vals.get(am_k):
+                        vals[am_k] = ln
+                    elif not _has_ethiopic(ln) and re.match(r"^[A-Za-z0-9\s\-–—',.]+$", ln) and not vals.get(en_k):
+                        vals[en_k] = ln
+
+            return vals, clean_full_text, page_w, page_h, decoy_count, ""
+    except Exception as exc:
+        return vals, "", 595.28, 841.89, 0, f"{type(exc).__name__}: {exc}"
+
+
+def extract_fayda_json_from_bytes(
+    raw_pdf: bytes,
+    template_id: str = "1",
+    mode: str = "color",
+    assets: Optional[Dict[str, object]] = None,
+) -> Dict[str, object]:
+    """Master Stage 1 extractor: pdfplumber clean A4 zones + fzImg0/fzImg1 crop OCR + pypdf fallback."""
+    if assets is None:
+        assets = extract_pdf_assets_from_bytes(raw_pdf)
+
+    doc = build_empty_card_json(template_id=template_id, mode=mode)
+    values: Dict[str, str] = doc["values"]  # type: ignore[assignment]
+    media: Dict[str, object] = doc["media"]  # type: ignore[assignment]
+    validation: Dict[str, object] = doc["validation"]  # type: ignore[assignment]
+    warnings: List[str] = validation["warnings"]  # type: ignore[assignment]
+
+    z_vals, clean_text, page_w, page_h, decoy_cnt, z_err = extract_efayda_a4_pdfplumber(raw_pdf)
+    doc["page_size_pt"] = {"width": round(page_w, 2), "height": round(page_h, 2)}
+    if z_err:
+        warnings.append(f"pdfplumber warning: {z_err}")
+    if decoy_cnt > 0:
+        warnings.append(f"Filtered {decoy_cnt} anti-scraping decoy characters (<3pt).")
+
+    for k, v in z_vals.items():
+        if v and k in values:
+            values[k] = v
+
+    # General parser over clean_text (only fills fields not already found in exact A4 zones)
+    if clean_text:
+        p_clean = parse_fayda_pdf_text(clean_text)
+        for k, v in p_clean.items():
+            if v and k in values and not values.get(k):
+                values[k] = v
+
+    # Targeted Tesseract OCR on fzImg0 (Expiry + Issue) & fzImg1 (FIN)
+    fz_front = assets.get("fz_front")
+    fz_back = assets.get("fz_back")
+    if fz_front is not None or fz_back is not None:
+        ocr_vals = _extract_mini_card_ocr_fields(fz_front, fz_back)  # type: ignore[arg-type]
+        for k, v in ocr_vals.items():
+            if v and k in values and not values.get(k):
+                values[k] = v
+        if not shutil.which("tesseract") and (not values.get("id_number") or not values.get("expiry_date")):
+            warnings.append("FIN / Issue / Expiry live inside fzImg0/fzImg1 images; install tesseract-ocr to read them.")
+
+    # Fallback to pypdf text extraction only if pdfplumber yielded nothing
+    if not clean_text:
+        try:
+            reader = _PdfReader(io.BytesIO(raw_pdf)) if _PdfReader is not None else __import__("pypdf").PdfReader(io.BytesIO(raw_pdf))
+            pypdf_txt = "\n".join((p.extract_text() or "") for p in reader.pages)
+            p_fb = parse_fayda_pdf_text(pypdf_txt)
+            for k, v in p_fb.items():
+                if v and k in values and not values.get(k):
+                    values[k] = v
+            clean_text = pypdf_txt
+        except Exception as exc:
+            warnings.append(f"pypdf text fallback skipped ({type(exc).__name__}).")
+
+    media["portrait_present"] = assets.get("portrait") is not None
+    media["qr_present"] = assets.get("qr") is not None
+    if assets.get("sheet") is not None:
+        media["source_type"] = "card_sheet"
+    elif fz_front is not None and fz_back is not None:
+        media["source_type"] = "efayda_a4_official_pdf"
+    elif not clean_text.strip():
+        media["source_type"] = "image_only_pdf"
+        warnings.append("PDF has no selectable text layer.")
+    else:
+        media["source_type"] = "text_pdf"
+
+    return validate_card_json_for_render(doc)
+
+
+def extract_fayda_json_from_pdf(
+    reader,
+    full_text: str,
+    template_id: str = "1",
+    mode: str = "color",
+    portrait_present: bool = False,
+    qr_present: bool = False,
+    has_card_sheet: bool = False,
+) -> Dict[str, object]:
+    """Stage 1: Extract all labels, values, coordinate metadata, and media status into JSON before rendering."""
+    doc = build_empty_card_json(template_id=template_id, mode=mode)
+    values: Dict[str, str] = doc["values"]  # type: ignore[assignment]
+    media: Dict[str, object] = doc["media"]  # type: ignore[assignment]
+    validation: Dict[str, object] = doc["validation"]  # type: ignore[assignment]
+    warnings: List[str] = validation["warnings"]  # type: ignore[assignment]
+
+    all_spans: List[Dict[str, object]] = []
+    for idx, page in enumerate(getattr(reader, "pages", [])):
+        _t, pw, ph, sp = _collect_pdf_spans_with_coords(page)
+        if idx == 0:
+            doc["page_size_pt"] = {"width": round(pw, 2), "height": round(ph, 2)}
+        all_spans.extend(sp)
+
+    coord_lines: List[str] = []
+    if all_spans:
+        cur_y = None
+        row_items: List[Tuple[float, str]] = []
+        for sp in all_spans:
+            y_bucket = round(float(sp["y"]) / 6.0)
+            if cur_y is None or abs(y_bucket - cur_y) <= 1:
+                row_items.append((float(sp["x"]), str(sp["text"])))
+                cur_y = y_bucket if cur_y is None else cur_y
+            else:
+                row_items.sort(key=lambda item: item[0])
+                coord_lines.append(" ".join(x[1] for x in row_items).strip())
+                row_items = [(float(sp["x"]), str(sp["text"]))]
+                cur_y = y_bucket
+        if row_items:
+            row_items.sort(key=lambda item: item[0])
+            coord_lines.append(" ".join(x[1] for x in row_items).strip())
+
+    merged_text = "\n".join([ln for ln in coord_lines if ln]) or str(full_text or "")
+    parsed = parse_fayda_pdf_text(merged_text)
+    if full_text and full_text != merged_text:
+        fallback_parsed = parse_fayda_pdf_text(full_text)
+        for k, v in fallback_parsed.items():
+            if v and not parsed.get(k):
+                parsed[k] = v
+
+    for k in values.keys():
+        if parsed.get(k):
+            values[k] = parsed[k]
+
+    media["portrait_present"] = bool(portrait_present)
+    media["qr_present"] = bool(qr_present)
+    if has_card_sheet:
+        media["source_type"] = "card_sheet"
+    elif not any(ln.strip() for ln in merged_text.splitlines()):
+        media["source_type"] = "image_only_pdf"
+        warnings.append("PDF has no selectable text layer; OCR or sheet passthrough required.")
+    else:
+        media["source_type"] = "text_pdf"
+
+    return validate_card_json_for_render(doc)
+
+
+def validate_card_json_for_render(card_json: Dict[str, object]) -> Dict[str, object]:
+    """Stage 2: Validate and normalize all JSON labels, values, coordinates, media, and validation flags."""
+    base = build_empty_card_json(
+        template_id=str(card_json.get("template_id") or "1"),
+        mode=str(card_json.get("mode") or "color"),
+    )
+    incoming = json.loads(json.dumps(card_json or {}))
+
+    if isinstance(incoming.get("page_size_pt"), dict):
+        base["page_size_pt"] = incoming["page_size_pt"]
+    if isinstance(incoming.get("media"), dict):
+        base["media"].update(incoming["media"])  # type: ignore[union-attr]
+
+    # Merge labels ensuring every Amharic & English label pair exists
+    inc_labels = incoming.get("labels") if isinstance(incoming.get("labels"), dict) else {}
+    labels: Dict[str, Dict[str, str]] = base["labels"]  # type: ignore[assignment]
+    for k, defaults in CARD_FIELD_LABELS.items():
+        if isinstance(inc_labels.get(k), dict):
+            for lk, lv in defaults.items():
+                labels[k][lk] = str(inc_labels[k].get(lk) or lv).strip()
+
+    # Merge & normalize values
+    inc_vals = incoming.get("values") if isinstance(incoming.get("values"), dict) else {}
+    vals: Dict[str, str] = base["values"]  # type: ignore[assignment]
+    for k in vals.keys():
+        if k in inc_vals and inc_vals[k] is not None:
+            vals[k] = str(inc_vals[k]).strip()
+
+    warns: List[str] = []
+    if isinstance(incoming.get("validation"), dict) and isinstance(incoming["validation"].get("warnings"), list):
+        warns.extend(str(w) for w in incoming["validation"]["warnings"] if str(w).strip())
+    elif isinstance(incoming.get("warnings"), list):
+        warns.extend(str(w) for w in incoming["warnings"] if str(w).strip())
+
+    fan_digits = re.sub(r"\D", "", vals.get("fan_number", ""))
+    if fan_digits and fan_digits not in _DEMO_FANS:
+        vals["fan_number"] = fan_digits[:16]
+    elif fan_digits in _DEMO_FANS:
+        vals["fan_number"] = ""
+        warns.append("Ignored demo placeholder FAN number.")
+    else:
+        warns.append("Missing FAN number in JSON payload.")
+
+    fin_digits = re.sub(r"\D", "", vals.get("id_number", ""))
+    if len(fin_digits) == 12 and fin_digits not in _DEMO_FINS:
+        vals["id_number"] = f"{fin_digits[:4]}-{fin_digits[4:8]}-{fin_digits[8:12]}"
+    elif fin_digits in _DEMO_FINS:
+        vals["id_number"] = ""
+        warns.append("Ignored demo placeholder FIN number.")
+
+    phone_digits = re.sub(r"\D", "", vals.get("phone_number", ""))
+    if len(phone_digits) >= 9 and phone_digits[-9:].startswith(("7", "9")):
+        vals["phone_number"] = "0" + phone_digits[-9:]
+
+    if vals.get("date_of_birth"):
+        vals["date_of_birth"] = _fmt_gc_date(vals["date_of_birth"])
+    if vals.get("expiry_date"):
+        vals["expiry_date"] = _fmt_gc_date(vals["expiry_date"])
+    if vals.get("date_of_issue"):
+        vals["date_of_issue"] = _fmt_gc_date(vals["date_of_issue"])
+
+    if not vals.get("nationality_am"):
+        vals["nationality_am"] = "ኢትዮጵያዊ"
+    if not vals.get("nationality"):
+        vals["nationality"] = "Ethiopian"
+
+    if not vals.get("serial_number"):
+        vals["serial_number"] = _make_sn(vals.get("fan_number") or "0000000000000000")
+
+    required_keys = [
+        "full_name_am",
+        "full_name_en",
+        "date_of_birth_eth",
+        "date_of_birth",
+        "sex",
+        "expiry_date",
+        "fan_number",
+        "phone_number",
+        "id_number",
+    ]
+    missing = [k for k in required_keys if not str(vals.get(k) or "").strip()]
+    base["validation"] = {
+        "missing_fields": missing,
+        "warnings": list(dict.fromkeys(warns)),
+    }
+    return base
+
+
+def render_id_card_from_json(
+    card_json: Dict[str, object],
+    portrait: Optional[Image.Image],
+    qr_img: Optional[Image.Image],
+    template_id: Optional[str] = None,
+    mode: Optional[str] = None,
+    return_meta: bool = False,
+):
+    """Stage 3: Render ID card strictly from validated JSON (labels + values + 1024x644 coordinates)."""
+    validated = validate_card_json_for_render(card_json)
+    tpl = str(template_id if template_id is not None else validated.get("template_id") or "1")
+    md = str(mode if mode is not None else validated.get("mode") or "color")
+    return render_id_card_pair(
+        validated["values"],  # type: ignore[arg-type]
+        portrait,
+        qr_img,
+        template_id=tpl,
+        mode=md,
+        return_meta=return_meta,
+        labels=validated["labels"],  # type: ignore[arg-type]
+    )
+
+
+def _render_from_efayda_card_image(
+    card_img: Image.Image,
+    template_id: str = "1",
+    mode: str = "color",
+    target_bytes: int = 4 * 1024 * 1024,
+) -> Tuple[bytes, str]:
+    """Preserve exact card positions & fields when input PDF is an already-rendered wide eFayda card sheet."""
+    rgb = card_img.convert("RGB")
+    w, h = rgb.size
+    gap_est = int(round(w * 0.018))
+    half_w = max(1, (w - gap_est) // 2)
+    front_crop = rgb.crop((0, 0, half_w, h))
+    back_crop = rgb.crop((min(w - 1, w - half_w), 0, w, h))
+
+    S = CARD_SCALE
+    CW, CH, GAP = int(round(1024 * S)), int(round(644 * S)), int(round(64 * S))
+    front_out = front_crop.resize((CW, CH), Image.Resampling.LANCZOS)
+    back_out = back_crop.resize((CW, CH), Image.Resampling.LANCZOS)
+
+    is_tpl2 = str(template_id).strip() == "2"
+    if is_tpl2:
+        front_out = ImageEnhance.Brightness(front_out).enhance(1.03)
+        back_out = ImageEnhance.Contrast(back_out).enhance(1.04)
+
+    if str(mode).lower() == "bw":
+        front_out = front_out.convert("L").convert("RGB")
+        back_out = back_out.convert("L").convert("RGB")
+
+    pair = Image.new("RGB", (CW * 2 + GAP, CH), (255, 255, 255))
+    pair.paste(front_out, (0, 0))
+    pair.paste(back_out, (CW + GAP, 0))
+    out_bytes = encode_png_exact_target(pair, target_bytes)
+    del front_crop, back_crop, front_out, back_out, pair
+    return out_bytes, "card-sheet-passthrough"
+
+
 @app.post("/api/render-card-png")
 async def api_render_card_png(
     file: UploadFile = File(...),
     template: str = Form("1"),
     mode: str = Form("color"),
     target_mb: float = Form(4.0),
+    card_json_override: Optional[str] = Form(None),
     background_tasks: BackgroundTasks = None,
 ):
     t_req0 = time.perf_counter()
@@ -899,39 +1931,61 @@ async def api_render_card_png(
     if not raw or not raw.startswith(b"%PDF"):
         raise HTTPException(status_code=400, detail="Valid Fayda PDF file required")
     try:
-        if _PdfReader is not None:
-            reader = _PdfReader(io.BytesIO(raw))
-        else:
-            from pypdf import PdfReader
-            reader = PdfReader(io.BytesIO(raw))
-        full_text = "\n".join((p.extract_text() or "") for p in reader.pages)
-        fields = parse_fayda_pdf_text(full_text)
+        assets = extract_pdf_assets_from_bytes(raw)
+        extracted_imgs = assets.get("extracted_imgs") or []
+        sheet_img = assets.get("sheet")
+        portrait = assets.get("portrait")
+        qr_img = assets.get("qr")
 
-        extracted_imgs: List[Image.Image] = []
-        for page in reader.pages:
-            for imf in getattr(page, "images", []):
-                try:
-                    im = Image.open(io.BytesIO(imf.data)).convert("RGBA")
-                    extracted_imgs.append(im)
-                except Exception:
-                    pass
+        if sheet_img is not None and not card_json_override:
+            if not _render_lock.acquire(timeout=4):
+                raise HTTPException(status_code=503, detail="Render worker busy, please retry.")
+            try:
+                target_bytes = int(max(1.0, min(25.0, float(target_mb or 4.0))) * 1024 * 1024)
+                out_bytes, c_mode = _render_from_efayda_card_image(sheet_img, template_id=template, mode=mode, target_bytes=target_bytes)  # type: ignore[arg-type]
+                total_ms = int((time.perf_counter() - t_req0) * 1000)
+                del extracted_imgs, sheet_img
+                if background_tasks is not None:
+                    background_tasks.add_task(gc.collect)
+                return Response(
+                    content=out_bytes,
+                    media_type="image/png",
+                    headers={
+                        "X-Render-Ms": str(total_ms),
+                        "X-Cutout-Ms": "0",
+                        "X-Cutout-Mode": c_mode,
+                        "X-Card-Json-Schema": "fayda-card-json-v1",
+                    },
+                )
+            finally:
+                _render_lock.release()
 
-        portrait: Optional[Image.Image] = None
-        qr_img: Optional[Image.Image] = None
-        for im in extracted_imgs:
-            w, h = im.size
-            ratio = w / max(1, h)
-            if 0.90 <= ratio <= 1.12 and w >= 160:
-                if qr_img is None or w * h > qr_img.size[0] * qr_img.size[1]:
-                    qr_img = im
-            elif 0.55 <= ratio <= 0.95 and h >= 120:
-                if portrait is None or w * h > portrait.size[0] * portrait.size[1]:
-                    portrait = im
+        card_json = extract_fayda_json_from_bytes(
+            raw,
+            template_id=template,
+            mode=mode,
+            assets=assets,
+        )
+        if card_json_override:
+            try:
+                ov = json.loads(card_json_override)
+                if isinstance(ov, dict):
+                    if isinstance(ov.get("values"), dict):
+                        card_json["values"].update(ov["values"])  # type: ignore[union-attr]
+                    if isinstance(ov.get("labels"), dict):
+                        card_json["labels"].update(ov["labels"])  # type: ignore[union-attr]
+                    card_json = validate_card_json_for_render(card_json)
+            except Exception:
+                pass
+
+        vals = card_json["values"]  # type: ignore[index]
+        missing = card_json["validation"]["missing_fields"]  # type: ignore[index]
+        populated_count = sum(1 for v in vals.values() if str(v or "").strip())
 
         if not _render_lock.acquire(timeout=4):
             raise HTTPException(status_code=503, detail="Render worker busy, please retry.")
         try:
-            pair, meta = render_id_card_pair(fields, portrait, qr_img, template_id=template, mode=mode, return_meta=True)
+            pair, meta = render_id_card_from_json(card_json, portrait, qr_img, template_id=template, mode=mode, return_meta=True)
             target_bytes = int(max(1.0, min(25.0, float(target_mb or 4.0))) * 1024 * 1024)
             out_bytes = encode_png_exact_target(pair, target_bytes)
             total_ms = int((time.perf_counter() - t_req0) * 1000)
@@ -945,6 +1999,9 @@ async def api_render_card_png(
                     "X-Render-Ms": str(total_ms),
                     "X-Cutout-Ms": str(meta.get("cutout_ms", 0)),
                     "X-Cutout-Mode": str(meta.get("cutout_mode", "none")),
+                    "X-Card-Json-Schema": "fayda-card-json-v1",
+                    "X-Card-Json-Fields": str(populated_count),
+                    "X-Card-Json-Missing": ",".join(missing)[:160],
                 },
             )
         finally:
@@ -953,3 +2010,82 @@ async def api_render_card_png(
         raise
     except Exception as exc:
         raise HTTPException(status_code=500, detail=str(exc)) from exc
+
+
+@app.post("/api/extract-card-json")
+async def api_extract_card_json(
+    file: UploadFile = File(...),
+    template: str = Form("1"),
+    mode: str = Form("color"),
+):
+    raw = await file.read()
+    if not raw or not raw.startswith(b"%PDF"):
+        raise HTTPException(status_code=400, detail="Valid Fayda PDF file required")
+    try:
+        return extract_fayda_json_from_bytes(raw, template_id=template, mode=mode)
+    except HTTPException:
+        raise
+    except Exception as exc:
+        raise HTTPException(status_code=500, detail=str(exc)) from exc
+
+
+@app.post("/api/render-card-json")
+async def api_render_card_json(
+    card_json: str = Form(...),
+    portrait_file: Optional[UploadFile] = File(None),
+    qr_file: Optional[UploadFile] = File(None),
+    template: Optional[str] = Form(None),
+    mode: Optional[str] = Form(None),
+    target_mb: float = Form(4.0),
+    background_tasks: BackgroundTasks = None,
+):
+    """Render an ID card PNG directly from a validated fayda-card-json-v1 payload (+ optional portrait/QR)."""
+    t_req0 = time.perf_counter()
+    try:
+        parsed_json = json.loads(card_json)
+        if not isinstance(parsed_json, dict):
+            raise HTTPException(status_code=400, detail="card_json must be a JSON object")
+    except HTTPException:
+        raise
+    except Exception as exc:
+        raise HTTPException(status_code=400, detail=f"Invalid card_json: {exc}") from exc
+
+    portrait: Optional[Image.Image] = None
+    qr_img: Optional[Image.Image] = None
+    if portrait_file is not None:
+        pb = await portrait_file.read()
+        if pb:
+            portrait = Image.open(io.BytesIO(pb)).convert("RGBA")
+    if qr_file is not None:
+        qb = await qr_file.read()
+        if qb:
+            qr_img = Image.open(io.BytesIO(qb)).convert("RGBA")
+
+    validated = validate_card_json_for_render(parsed_json)
+    missing = validated["validation"]["missing_fields"]  # type: ignore[index]
+    populated_count = sum(1 for v in validated["values"].values() if str(v or "").strip())  # type: ignore[union-attr]
+
+    if not _render_lock.acquire(timeout=4):
+        raise HTTPException(status_code=503, detail="Render worker busy, please retry.")
+    try:
+        pair, meta = render_id_card_from_json(validated, portrait, qr_img, template_id=template, mode=mode, return_meta=True)
+        target_bytes = int(max(1.0, min(25.0, float(target_mb or 4.0))) * 1024 * 1024)
+        out_bytes = encode_png_exact_target(pair, target_bytes)
+        total_ms = int((time.perf_counter() - t_req0) * 1000)
+        del pair
+        if background_tasks is not None:
+            background_tasks.add_task(gc.collect)
+        return Response(
+            content=out_bytes,
+            media_type="image/png",
+            headers={
+                "X-Render-Ms": str(total_ms),
+                "X-Cutout-Ms": str(meta.get("cutout_ms", 0)),
+                "X-Cutout-Mode": str(meta.get("cutout_mode", "none")),
+                "X-Card-Json-Schema": "fayda-card-json-v1",
+                "X-Card-Json-Fields": str(populated_count),
+                "X-Card-Json-Missing": ",".join(missing)[:160],
+            },
+        )
+    finally:
+        _render_lock.release()

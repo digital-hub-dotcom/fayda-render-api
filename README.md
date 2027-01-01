@@ -1,19 +1,19 @@
-# Fayda Render API (`fayda-render-api` v2.2.4)
+# Fayda Render API (`fayda-render-api` v2.2.8)
 
-Docker-ready FastAPI service for **FaydaPass** portrait cutout (`/api/remove`) and Telegram Bot PDF-to-ID-Card PNG rendering (`/api/render-card-png`), optimized for fast sub-10s warm responses on Render Free Tier (512 MB RAM).
+Docker-ready FastAPI service for **FaydaPass** portrait cutout (`/api/remove`), JSON-first card extraction (`/api/extract-card-json`), and ID card PNG rendering (`/api/render-card-png` & `/api/render-card-json`), tuned for sub-10s warm renders on Render Free Tier (512 MB RAM).
+
+## What's New in v2.2.8
+- Official eFayda A4 PDF extractor (`pdfplumber` with character filter `size >= 3.0 pt`) that strips all `FAYDA_LOCK_V1` 1 pt anti-scraping decoy characters (`Abebe Kebede Tesfaye`, `0000111122223333`, `0911223344`, `Addis Ababa`, `Bole`) and reads exact A4 demographic boxes without `pypdf` CMap crashes
+- Direct `/Resources /XObject` image decoding (`/Im1` portrait, `/Im2` QR, `/fzImg0` front mini-card, `/fzImg1` back mini-card) avoiding `SMask` errors and never pasting composite mini-cards as portraits
+- Targeted Tesseract OCR (`tesseract-ocr` + `tesseract-ocr-eng` installed in `Dockerfile`) on 3 isolated white-padded crops:
+  - `fzImg0` Expiry `(0.115, 0.768, 0.560, 0.804)`
+  - `fzImg0` Issue Date `(0.875, 0.175, 0.938, 0.505)` rotated `-90 deg` (CW)
+  - `fzImg1` FIN `(0.580, 0.648, 0.925, 0.688)`
+- Zero tofu-box ASCII-in-Ethiopic leaks, pre-baked Template #1 & #2 canvases, exact `1024x644` coordinate contract, full `fayda-card-json-v1` schema, and exact 4 MB PNG output
 
 ## Endpoints
-- `GET /health` (and `GET /`) — Health check (`"version": "2.2.4"`, `"cached_templates": ["1","2"]`, `"scipy_fast_cutout": true`)
-- `POST /api/remove` — Multipart `file` -> transparent PNG portrait cutout (`X-Cutout-Mode`)
-- `POST /api/render-card-png` — Multipart `file` (Fayda PDF), optional `template` (`1` or `2`), `mode` (`color` or `bw`), `target_mb` (`4.0`) -> exact 4 MB HD side-by-side PNG (`X-Render-Ms`, `X-Cutout-Ms`, `X-Cutout-Mode`)
-
-## What's New in v2.2.4
-- Pre-baked Template #1 and #2 static canvases at startup (front RGBA + back RGB) so requests just call `.copy()` instead of disk loads, Lanczos resizes, and logo tinting
-- Vectorized studio/white cutout using `scipy.ndimage.binary_propagation` (~7 ms desktop vs ~385 ms pure-Python stack floodfill), with an in-place NumPy fallback (~40 ms)
-- Pre-imported `pypdf.PdfReader`, `BackgroundTasks` post-response `gc.collect()`, `_render_lock.acquire(timeout=4)`, and `--timeout-keep-alive 15`
-- Keeps `u2netp` build pre-cache, `S = 1.35` (`2850x869`), `compress_level=1`, exact 4,194,304-byte PNG padding, Template #2 tinting (`#8E9F6E` / `#8A8649` / `#0F5F6B` / brighter white star), and `27.5`-scale back-card address text
-
-## Deploy on Render.com
-1. Upload all 12 files directly to the root of your `fayda-render-api` GitHub repo.
-2. Confirm `https://fayda-render-api.onrender.com/health` returns `"ok": true` and `"version": "2.2.4"`.
-3. Ping `/health` every 5-10 minutes (e.g. UptimeRobot) so the container stays warm inside the bot's 10s render ceiling.
+- `GET /health` -> `"version": "2.2.8"`, `"pdfplumber_enabled": true`, `"tesseract_enabled": true`, `"cached_templates": ["1", "2"]`
+- `POST /api/extract-card-json` -> validated `fayda-card-json-v1` JSON
+- `POST /api/render-card-png` -> 4 MB HD side-by-side PNG (`X-Render-Ms`, `X-Cutout-Mode`, `X-Card-Json-Missing`)
+- `POST /api/render-card-json` -> render PNG directly from validated JSON + optional portrait/QR
+- `POST /api/remove` -> transparent PNG portrait cutout

@@ -6,6 +6,8 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
     libgomp1 \
     fonts-noto-core \
     fonts-dejavu-core \
+    tesseract-ocr \
+    tesseract-ocr-eng \
     && rm -rf /var/lib/apt/lists/*
 
 ENV U2NET_HOME=/app/.u2net
