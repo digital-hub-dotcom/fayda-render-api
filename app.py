@@ -48,7 +48,7 @@ POST_PROCESS_MASK = os.getenv("POST_PROCESS_MASK", "0").strip() == "1"
 FORCE_REMBG = os.getenv("FORCE_REMBG", "0").strip() == "1"
 HERE = Path(__file__).resolve().parent
 
-app = FastAPI(title="Fayda Render API", version="2.2.8")
+app = FastAPI(title="Fayda Render API", version="2.2.9")
 app.add_middleware(
     CORSMiddleware,
     allow_origins=["*"],
@@ -273,21 +273,27 @@ def get_session():
 
 
 def _is_clean_uniform_bg(img: Image.Image) -> Tuple[bool, Tuple[float, float, float]]:
-    """Vectorized studio/white/plain border detector so 0.1 vCPU skips heavy ONNX inference."""
+    """Robust median+MAD studio/white/plain border detector (resistant to a few hair/shoulder edge pixels)
+    so 0.1 vCPU skips heavy ONNX inference on clean official Fayda portraits."""
     arr = np.asarray(img.convert("RGB"), dtype=np.float32)
     h, w, _ = arr.shape
     if w < 16 or h < 16:
         return False, (255.0, 255.0, 255.0)
     top_row = arr[min(2, h - 1), :: max(1, w // 18)]
-    y_stop = max(1, int(h * 0.48))
+    y_stop = max(1, int(h * 0.35))
     y_step = max(1, h // 18)
     left_col = arr[:y_stop:y_step, min(2, w - 1)]
     right_col = arr[:y_stop:y_step, max(0, w - 3)]
     samples = np.concatenate([top_row, left_col, right_col], axis=0)
-    mean_rgb = samples.mean(axis=0)
-    max_std = float(samples.std(axis=0).max())
-    mr, mg, mb = float(mean_rgb[0]), float(mean_rgb[1]), float(mean_rgb[2])
-    is_light_or_plain = (min(mr, mg, mb) >= 185.0 and max_std <= 20.0) or (max_std <= 11.0)
+    med_rgb = np.median(samples, axis=0)
+    mad_rgb = np.median(np.abs(samples - med_rgb), axis=0)
+    max_mad = float(mad_rgb.max())
+    inlier_ratio = float((np.abs(samples - med_rgb).sum(axis=1) <= 45.0).mean())
+    mr, mg, mb = float(med_rgb[0]), float(med_rgb[1]), float(med_rgb[2])
+    is_light_or_plain = (
+        (inlier_ratio >= 0.68 and min(mr, mg, mb) >= 180.0 and max_mad <= 12.0)
+        or (inlier_ratio >= 0.78 and max_mad <= 6.0)
+    )
     return is_light_or_plain, (mr, mg, mb)
 
 
@@ -1092,7 +1098,7 @@ def health():
     return {
         "ok": True,
         "service": "fayda-render-api",
-        "version": "2.2.8",
+        "version": "2.2.9",
         "model": MODEL_NAME,
         "alpha_matting": ALPHA_MATTING,
         "post_process_mask": POST_PROCESS_MASK,
