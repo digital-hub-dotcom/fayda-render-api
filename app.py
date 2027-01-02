@@ -56,7 +56,7 @@ POST_PROCESS_MASK = os.getenv("POST_PROCESS_MASK", "0").strip() == "1"
 FORCE_REMBG = os.getenv("FORCE_REMBG", "0").strip() == "1"
 HERE = Path(__file__).resolve().parent
 
-app = FastAPI(title="Fayda Render API", version="2.4.1")
+app = FastAPI(title="Fayda Render API", version="2.4.3")
 app.add_middleware(
     CORSMiddleware,
     allow_origins=["*"],
@@ -68,7 +68,7 @@ app.add_middleware(
 _session = None
 _render_lock = threading.Lock()
 _base_canvas_cache: Dict[str, Tuple[Image.Image, Image.Image]] = {}
-CARD_SCALE = 1.35
+CARD_SCALE = 1.44  # Exact 1.600 Mini App ratio (1440x900, gap 101 -> matches 2400x1500, gap 168)
 _font_cache: Dict[Tuple[str, int], ImageFont.FreeTypeFont] = {}
 _discovered_fonts: Optional[Dict[str, Optional[str]]] = None
 
@@ -267,6 +267,285 @@ def draw_text_fit(
         fnt = _get_font(sz, bold=bold, ethiopic=is_eth)
         draw.text((cx, y), seg, fill=fill, font=fnt, anchor="ls")
         cx += draw.textlength(seg, font=fnt)
+
+
+def _card_geom():
+    """Exact Mini App app.js coordinate & font scaling on 1000x624 logical space (aspect 1.600):
+    CW = 1000 * S, CH = 625 * S, GAP = 70 * S (scales 2400x1500, GAP=168 cleanly).
+    sx(x) = (x / 1000) * CW, sy(y) = (y / 624) * CH, fs(sz) = (sz * 1.12) * (CW / 1000)."""
+    cw = int(round(1000 * CARD_SCALE))
+    ch = int(round(625 * CARD_SCALE))
+    gap = int(round(70 * CARD_SCALE))
+    sx = lambda v: (float(v) / 1000.0) * cw
+    sy = lambda v: (float(v) / 624.0) * ch
+    fs = lambda sz: (float(sz) * 1.12) * (cw / 1000.0)
+    return cw, ch, gap, sx, sy, fs
+
+
+def _parse_hex_rgb(hex_str: str, fallback: Tuple[int, int, int]) -> Tuple[int, int, int]:
+    s = str(hex_str or "").strip().lstrip("#").lower()
+    if s == "8e9f6e":
+        s = "787b2e"
+    elif s == "b45e2a":
+        s = "b87044"
+    if len(s) == 6 and re.match(r"^[0-9a-f]{6}$", s):
+        return (int(s[0:2], 16), int(s[2:4], 16), int(s[4:6], 16))
+    return fallback
+
+
+def _draw_justified_text(
+    draw: ImageDraw.ImageDraw,
+    text: str,
+    x_left: float,
+    y_base: float,
+    target_w: float,
+    size: float,
+    fill: Tuple[int, int, int, int],
+    bold: bool = True,
+) -> None:
+    """Exact parity with app.js FAN digit justification across barW at sy(493)."""
+    s = str(text or "").strip()
+    if not s:
+        return
+    sz = max(10, int(round(size)))
+    fnt = _get_font(sz, bold=bold, ethiopic=False)
+    chars = list(s)
+    widths = [draw.textlength(ch, font=fnt) for ch in chars]
+    total_w = sum(widths)
+    if len(chars) > 1 and total_w < target_w:
+        gap_sp = (target_w - total_w) / float(len(chars) - 1)
+        cur_x = x_left
+        for ch, cw_ch in zip(chars, widths):
+            draw.text((cur_x, y_base), ch, fill=fill, font=fnt, anchor="ls")
+            cur_x += cw_ch + gap_sp
+    else:
+        draw_text_fit(draw, s, x_left + target_w / 2.0, y_base, size, fill, bold=bold, align="center", max_w=target_w)
+
+
+def _draw_vertical_issue_strip(
+    front: Image.Image,
+    iss_am_lbl: str,
+    iss_eth_val: str,
+    iss_en_lbl: str,
+    iss_gc_val: str,
+    lc_rgba: Tuple[int, int, int, int],
+    ink_rgba: Tuple[int, int, int, int],
+    sx,
+    sy,
+    fs,
+) -> None:
+    """Exact parity with app.js:
+    cf.translate(sx(39), sy(582)); cf.rotate(-Math.PI/2); cf.font = F(18, '800');
+    'የተሰጠበት ቀን:' at 0, eth at sx(126), 'Date of issue:' at sx(280), gc at sx(426)."""
+    if not iss_eth_val and not iss_gc_val:
+        return
+    strip_w = max(10, int(round(sx(585))))
+    strip_h = max(10, int(round(sx(48))))
+    base_y = int(round(sx(34)))
+    v_strip = Image.new("RGBA", (strip_w, strip_h), (0, 0, 0, 0))
+    dv = ImageDraw.Draw(v_strip)
+    f_sz = fs(18)
+    draw_text_fit(dv, iss_am_lbl, 0.0, base_y, f_sz, lc_rgba, bold=True)
+    draw_text_fit(dv, iss_eth_val, sx(126), base_y, f_sz, ink_rgba, bold=True)
+    draw_text_fit(dv, iss_en_lbl, sx(280), base_y, f_sz, lc_rgba, bold=True)
+    draw_text_fit(dv, iss_gc_val, sx(426), base_y, f_sz, ink_rgba, bold=True)
+    v_rot = v_strip.rotate(90, expand=True)
+    paste_x = int(round(sx(39))) - base_y
+    paste_y = int(round(sy(582))) - (strip_w - 1)
+    front.alpha_composite(v_rot, (paste_x, paste_y))
+
+
+def _wrap_addr_word_or_char(draw: ImageDraw.ImageDraw, text: str, sz_px: int, max_w: float) -> List[str]:
+    t = str(text or "").strip()
+    if not t:
+        return []
+    if _measure_mixed(draw, t, sz_px, bold=True) <= max_w:
+        return [t]
+    words = t.split()
+    out: List[str] = []
+    cur = ""
+    for wd in words:
+        cand = f"{cur} {wd}" if cur else wd
+        if _measure_mixed(draw, cand, sz_px, bold=True) <= max_w:
+            cur = cand
+        else:
+            if cur:
+                out.append(cur)
+            if _measure_mixed(draw, wd, sz_px, bold=True) <= max_w:
+                cur = wd
+            else:
+                part = ""
+                for ch in wd:
+                    p_cand = part + ch
+                    if part and _measure_mixed(draw, p_cand, sz_px, bold=True) > max_w:
+                        out.append(part)
+                        part = ch
+                    else:
+                        part = p_cand
+                cur = part
+    if cur:
+        out.append(cur)
+    return out
+
+
+def _wrap_addr_hyphen_or_word(draw: ImageDraw.ImageDraw, raw_text: str, sz_px: int, max_w: float) -> List[str]:
+    """Exact parity with app.js wrapAfterHyphenOrWord()."""
+    t = re.sub(r"[!:;~^*]+$", "", str(raw_text or "")).strip()
+    t = re.sub(r"\s+", " ", t)
+    if not t:
+        return []
+    if _measure_mixed(draw, t, sz_px, bold=True) <= max_w:
+        return [t]
+    if not re.search(r"[-–—]", t):
+        return _wrap_addr_word_or_char(draw, t, sz_px, max_w)
+    segs: List[Tuple[str, str]] = []
+    buf = ""
+    i = 0
+    n = len(t)
+    while i < n:
+        ch = t[i]
+        buf += ch
+        if ch in ("-", "–", "—"):
+            trail = ""
+            while i + 1 < n and t[i + 1].isspace():
+                i += 1
+                trail += t[i]
+            segs.append((buf.strip(), trail))
+            buf = ""
+        i += 1
+    if buf.strip():
+        segs.append((buf.strip(), ""))
+    if len(segs) <= 1:
+        return _wrap_addr_word_or_char(draw, t, sz_px, max_w)
+    lines: List[str] = []
+    cur = ""
+    prev_join = ""
+    for seg_txt, seg_join in segs:
+        cand = f"{cur}{prev_join}{seg_txt}" if cur else seg_txt
+        if cur and _measure_mixed(draw, cand, sz_px, bold=True) <= max_w:
+            cur = cand
+            prev_join = seg_join
+        else:
+            if cur:
+                lines.extend(_wrap_addr_word_or_char(draw, cur, sz_px, max_w))
+            cur = seg_txt
+            prev_join = seg_join
+    if cur:
+        lines.extend(_wrap_addr_word_or_char(draw, cur, sz_px, max_w))
+    return lines
+
+
+def _draw_back_address_block(
+    db: ImageDraw.ImageDraw,
+    fields: Dict[str, str],
+    ink_rgb: Tuple[int, int, int],
+    sx,
+    sy,
+) -> None:
+    """Exact parity with app.js buildAddrLayout(): starts at y=256, sy(fontSz),
+    maxAddrW=sx(384), MAX_ADDR_Y=492, Tier 1 (27.5/27.5/29/44) -> Tier 2 (27.5/24.5/26/36) -> shrink."""
+    addr_pairs = [
+        (fields.get("region_am", ""), fields.get("region", "")),
+        (fields.get("zone_am", ""), fields.get("zone", "")),
+        (fields.get("woreda_am", ""), fields.get("woreda", "")),
+    ]
+    max_addr_w = sx(384)
+
+    def _build_layout(font_sz: float, wrap_step: float, am_en_step: float, pair_gap: float):
+        sz_px = max(10, int(round(sy(font_sz))))
+        items: List[Tuple[str, float]] = []
+        cur_y = 256.0
+        last_y = 256.0
+        for idx, (am_v, en_v) in enumerate(addr_pairs):
+            am_lines = _wrap_addr_hyphen_or_word(db, am_v, sz_px, max_addr_w) if am_v else []
+            en_lines = _wrap_addr_hyphen_or_word(db, en_v, sz_px, max_addr_w) if en_v else []
+            if am_lines:
+                for li, ln in enumerate(am_lines):
+                    items.append((ln, cur_y))
+                    last_y = cur_y
+                    cur_y += wrap_step if li < len(am_lines) - 1 else am_en_step
+            if en_lines:
+                for li, ln in enumerate(en_lines):
+                    items.append((ln, cur_y))
+                    last_y = cur_y
+                    if li < len(en_lines) - 1:
+                        cur_y += wrap_step
+                    else:
+                        cur_y += pair_gap if idx < 2 else 34.0
+            elif am_lines:
+                cur_y += (pair_gap - am_en_step) if idx < 2 else 0.0
+        return items, last_y, font_sz
+
+    layout_items, last_y, chosen_sz = _build_layout(27.5, 27.5, 29.0, 44.0)
+    if last_y > 492.0:
+        layout_items, last_y, chosen_sz = _build_layout(27.5, 24.5, 26.0, 36.0)
+    if last_y > 492.0:
+        for fsz in (25.5, 24.0, 22.5, 21.0, 19.5, 18.5):
+            layout_items, last_y, chosen_sz = _build_layout(fsz, fsz * 0.96, fsz * 1.04, fsz * 1.38)
+            if last_y <= 492.0:
+                break
+
+    for txt_ln, y_u in layout_items:
+        draw_text_fit(db, txt_ln, sx(55), sy(y_u), sy(chosen_sz), ink_rgb, bold=True, max_w=max_addr_w)
+
+
+def _enhance_and_trim_portrait(src: Image.Image, bw: bool = False) -> Image.Image:
+    """Exact parity with app.js drawPortrait(): adaptive brightness/contrast/saturation + bottom blank-row trim."""
+    im = src.convert("RGBA")
+    arr = np.asarray(im, dtype=np.uint8)
+    h, w, _ = arr.shape
+    if h > 36 and w > 16:
+        max_scan = min(40, int(round(h * 0.12)))
+        cut_rows = 0
+        for r in range(h - 1, h - 1 - max_scan, -1):
+            row = arr[r]
+            a_mask = row[:, 3] >= 18
+            opq = int(a_mask.sum())
+            if (opq / float(w)) < 0.04:
+                cut_rows += 1
+                continue
+            rgb_opq = row[a_mask, :3]
+            is_white = (rgb_opq[:, 0] > 224) & (rgb_opq[:, 1] > 224) & (rgb_opq[:, 2] > 224) & ((rgb_opq.max(axis=1) - rgb_opq.min(axis=1)) < 22)
+            if (float(is_white.sum()) / float(opq)) >= 0.92:
+                cut_rows += 1
+            else:
+                break
+        if cut_rows > 0 and (h - cut_rows) > 32:
+            im = im.crop((0, 0, w, h - cut_rows))
+            arr = np.asarray(im, dtype=np.uint8)
+
+    alpha_ch = im.split()[-1]
+    a_mask_all = arr[:, :, 3] >= 20
+    if a_mask_all.any():
+        rgb_vis = arr[a_mask_all, :3].astype(np.float32)
+        avg_lum = float((0.299 * rgb_vis[:, 0] + 0.587 * rgb_vis[:, 1] + 0.114 * rgb_vis[:, 2]).mean())
+    else:
+        avg_lum = 140.0
+    low_boost = 1.28 if avg_lum < 95.0 else (1.19 if avg_lum < 125.0 else 1.14)
+
+    rgb_im = im.convert("RGB")
+    if bw:
+        rgb_im = rgb_im.convert("L").convert("RGB")
+        rgb_im = ImageEnhance.Brightness(rgb_im).enhance(low_boost * 0.98)
+        rgb_im = ImageEnhance.Contrast(rgb_im).enhance(1.13)
+    else:
+        rgb_im = ImageEnhance.Brightness(rgb_im).enhance(low_boost)
+        rgb_im = ImageEnhance.Contrast(rgb_im).enhance(1.09)
+        rgb_im = ImageEnhance.Color(rgb_im).enhance(1.12)
+    out = rgb_im.convert("RGBA")
+    out.putalpha(alpha_ch)
+    return out
+
+
+def _paste_portrait_bottom_contain(dst: Image.Image, src: Image.Image, bx: int, by: int, bw: int, bh: int) -> None:
+    """Contain fit anchored cleanly to the bottom edge (matches app.js drawPortrait dx/dy)."""
+    sw, sh = src.size
+    sc = min(bw / max(1, sw), bh / max(1, sh))
+    nw, nh = max(1, int(round(sw * sc))), max(1, int(round(sh * sc)))
+    rs = src.resize((nw, nh), Image.Resampling.LANCZOS)
+    ox = bx + (bw - nw) // 2
+    oy = by + (bh - nh)
+    dst.alpha_composite(rs, (ox, oy))
 
 
 # ---------------------------------------------------------------------------
@@ -846,17 +1125,14 @@ LAYOUT_BOXES_NORM1000: Dict[str, Dict[str, List[int]]] = {
 
 
 def _get_baked_base_canvases(template_id: str) -> Tuple[Image.Image, Image.Image]:
-    """Build & cache static front (RGBA) and back (RGB) graphics, emblems, boxes, and headers once at startup.
-    All field labels and values are drawn dynamically from the validated JSON payload."""
+    """Build & cache static front (RGBA) and back (RGB) graphics, emblems, boxes, and headers once at startup
+    using the EXACT Mini App app.js 1000x624 coordinate system and fs(sz) = sz * 1.12 * (CW / 1000) sizing."""
     key = "2" if str(template_id).strip() == "2" else "1"
     cached = _base_canvas_cache.get(key)
     if cached is not None:
         return cached
 
-    S = CARD_SCALE
-    CW, CH = int(round(1024 * S)), int(round(644 * S))
-    sx = lambda v: v * S
-    sy = lambda v: v * S
+    CW, CH, _GAP, sx, sy, fs = _card_geom()
     is_tpl2 = key == "2"
 
     INK = (11, 15, 20, 255)
@@ -873,8 +1149,9 @@ def _get_baked_base_canvases(template_id: str) -> Tuple[Image.Image, Image.Image
 
     star_im = _load_asset("star_watermark_v411.png")
     if star_im is not None:
-        st_sz = int(round(sx(310)))
-        st_r = star_im.resize((st_sz, st_sz), Image.Resampling.LANCZOS)
+        sw_px = int(round(sx(336)))
+        sh_px = int(round(sy(336)))
+        st_r = star_im.resize((sw_px, sh_px), Image.Resampling.LANCZOS)
         r_ch, g_ch, b_ch, a_ch = st_r.split()
         if is_tpl2:
             r_ch = r_ch.point(lambda p: int(min(255, 195 + p * 0.24)))
@@ -882,17 +1159,26 @@ def _get_baked_base_canvases(template_id: str) -> Tuple[Image.Image, Image.Image
             b_ch = b_ch.point(lambda p: int(min(255, 212 + p * 0.17)))
         a_ch = a_ch.point(lambda p: int(p * (0.34 if is_tpl2 else 0.20)))
         st_r = Image.merge("RGBA", (r_ch, g_ch, b_ch, a_ch))
-        front.alpha_composite(st_r, (int(round(sx(642))), int(round(sy(158)))))
+        st_x = int(round(sx(811) - sw_px * 0.5))
+        st_y = int(round(sy(315) - sh_px * 0.5))
+        front.alpha_composite(st_r, (st_x, st_y))
 
     flag_im = _load_asset("flag_et.png")
     if flag_im is not None:
-        front.alpha_composite(flag_im.resize((int(round(sx(142))), int(round(sy(74.5)))), Image.Resampling.LANCZOS), (int(round(sx(62))), int(round(sy(19.5)))))
+        front.alpha_composite(
+            flag_im.resize((int(round(sx(142))), int(round(sy(74.5)))), Image.Resampling.LANCZOS),
+            (int(round(sx(62))), int(round(sy(19.5)))),
+        )
 
     nid_im = _load_asset("nid_logo.png")
     if nid_im is not None:
-        nr = int(round(sx(73)))
+        r_nid = sx(38)
+        nr = int(round(r_nid * 1.92))
         nid_draw = _tint_rgba(nid_im, (15, 95, 107), strength=0.72) if is_tpl2 else nid_im
-        front.alpha_composite(nid_draw.resize((nr, nr), Image.Resampling.LANCZOS), (int(round(sx(774 - 36.5))), int(round(sy(58 - 36.5)))))
+        front.alpha_composite(
+            nid_draw.resize((nr, nr), Image.Resampling.LANCZOS),
+            (int(round(sx(774) - r_nid * 0.96)), int(round(sy(58) - r_nid * 0.96))),
+        )
 
     fayda_im = _load_asset("fayda_wordmark.png")
     if fayda_im is not None:
@@ -900,31 +1186,49 @@ def _get_baked_base_canvases(template_id: str) -> Tuple[Image.Image, Image.Image
         fw_im = fw_src.resize((int(round(sx(156))), int(round(sy(62)))), Image.Resampling.LANCZOS)
         front.alpha_composite(fw_im, (int(round(sx(791))), int(round(sy(382)))))
 
-    # Static front card title headers & white FAN barcode card box
     df = ImageDraw.Draw(front)
-    draw_text_fit(df, "ብሔራዊ መታወቂያ", sx(884), sy(50), sy(17.5), TEAL, bold=True, align="center", max_w=sx(166))
-    draw_text_fit(df, "National ID", sx(884), sy(76), sy(21.5), TEAL, bold=True, align="center", max_w=sx(166))
-    draw_text_fit(df, "የኢትዮጵያ ዲጂታል መታወቂያ ካርድ", sx(476), sy(54), sy(24), INK, bold=True, align="center", max_w=sx(520))
-    draw_text_fit(df, "Ethiopian Digital ID Card", sx(476), sy(87), sy(26), INK, bold=True, align="center", max_w=sx(520))
-    df.rounded_rectangle([int(round(sx(450))), int(round(sy(469))), int(round(sx(450 + 269))), int(round(sy(469 + 107)))], radius=int(round(sx(10))), fill=(255, 255, 255, 255))
+    draw_text_fit(df, "ብሔራዊ መታወቂያ", sx(884), sy(50), fs(17.5), TEAL, bold=True, align="center", max_w=sx(166))
+    draw_text_fit(df, "National ID", sx(884), sy(76), fs(21.5), TEAL, bold=True, align="center", max_w=sx(166))
+    draw_text_fit(df, "የኢትዮጵያ ዲጂታል መታወቂያ ካርድ", sx(476), sy(54), fs(24), INK, bold=True, align="center", max_w=sx(520))
+    draw_text_fit(df, "Ethiopian Digital ID Card", sx(476), sy(87), fs(26), INK, bold=True, align="center", max_w=sx(520))
+    df.rounded_rectangle(
+        [int(round(sx(450))), int(round(sy(469))), int(round(sx(450 + 269))), int(round(sy(469 + 107)))],
+        radius=max(3, int(round(10.0 * (CW / 2400.0)))),
+        fill=(255, 255, 255, 255),
+    )
 
-    # Static back white boxes & legal notice (field labels are drawn from JSON)
     back_rgb = back.convert("RGB")
     db = ImageDraw.Draw(back_rgb)
-    db.rounded_rectangle([int(round(sx(448))), int(round(sy(29))), int(round(sx(448 + 513))), int(round(sy(29 + 514)))], radius=int(round(sx(12))), fill=(255, 255, 255))
-    db.rounded_rectangle([int(round(sx(55))), int(round(sy(510))), int(round(sx(55 + 289))), int(round(sy(510 + 37)))], radius=int(round(sx(7))), fill=(255, 255, 255))
-    db.line([int(round(sx(110))), int(round(sy(515))), int(round(sx(110))), int(round(sy(542)))], fill=(136, 136, 136), width=max(2, int(round(S * 1.5))))
+    db.rounded_rectangle(
+        [int(round(sx(448))), int(round(sy(29))), int(round(sx(448 + 513))), int(round(sy(29 + 514)))],
+        radius=max(4, int(round(12.0 * (CW / 2400.0)))),
+        fill=(255, 255, 255),
+    )
+    db.rounded_rectangle(
+        [int(round(sx(55))), int(round(sy(510))), int(round(sx(55 + 289))), int(round(sy(510 + 37)))],
+        radius=max(3, int(round(7.0 * (CW / 2400.0)))),
+        fill=(255, 255, 255),
+    )
+    db.line(
+        [int(round(sx(110))), int(round(sy(515))), int(round(sx(110))), int(round(sy(542)))],
+        fill=(136, 136, 136),
+        width=max(1, int(round(1.5 * (CW / 2400.0)))),
+    )
     draw_text_fit(
         db,
         "ይህ መታወቂያ ጠፍቶ ካገኛችሁት በአቅራቢያዎ ላለ ፖሊስ ጣቢያ ወይም ለተቋሙ ያስረክቡ። ለተጨማሪ 9779 ላይ ይደውሉ ወይም id.et/cardprint ይጎብኙ።",
-        sx(55), sy(576), sy(15.2), (17, 24, 39), bold=True, max_w=sx(696),
+        sx(55), sy(577), fs(12.2), (17, 24, 39), bold=True, max_w=sx(692),
     )
     draw_text_fit(
         db,
         "If lost and found, please return to nearby police station or to the institution. Call 9779 or visit id.et/cardprint for more.",
-        sx(55), sy(601), sy(15.2), (17, 24, 39), bold=True, max_w=sx(696),
+        sx(55), sy(597), fs(12.2), (17, 24, 39), bold=True, max_w=sx(692),
     )
-    db.rounded_rectangle([int(round(sx(764))), int(round(sy(564))), int(round(sx(764 + 200))), int(round(sy(564 + 36)))], radius=int(round(sx(7))), fill=(255, 255, 255))
+    db.rounded_rectangle(
+        [int(round(sx(764))), int(round(sy(564))), int(round(sx(764 + 200))), int(round(sy(564 + 36)))],
+        radius=max(3, int(round(7.0 * (CW / 2400.0)))),
+        fill=(255, 255, 255),
+    )
 
     _base_canvas_cache[key] = (front, back_rgb)
     return front, back_rgb
@@ -947,18 +1251,16 @@ def render_id_card_pair(
     mode: str = "color",
     return_meta: bool = False,
     labels: Optional[Dict[str, Dict[str, str]]] = None,
+    label_color: str = "",
 ):
-    S = CARD_SCALE
-    CW, CH, GAP = int(round(1024 * S)), int(round(644 * S)), int(round(64 * S))
-    sx = lambda v: v * S
-    sy = lambda v: v * S
+    CW, CH, GAP, sx, sy, fs = _card_geom()
 
     is_tpl2 = str(template_id).strip() == "2"
     INK = (11, 15, 20, 255)
     INK_RGB = (11, 15, 20)
-    OLIVE = (142, 159, 110, 255) if is_tpl2 else (180, 94, 42, 255)
-    OLIVE_RGB = OLIVE[:3]
-    lbl_bold = not is_tpl2
+    default_lc_rgb = (120, 123, 46) if is_tpl2 else (184, 112, 68)
+    OLIVE_RGB = _parse_hex_rgb(label_color, default_lc_rgb)
+    OLIVE = (OLIVE_RGB[0], OLIVE_RGB[1], OLIVE_RGB[2], 255)
     lbls = labels or {}
 
     front_base, back_base = _get_baked_base_canvases(template_id)
@@ -967,81 +1269,70 @@ def render_id_card_pair(
     df = ImageDraw.Draw(front)
     db = ImageDraw.Draw(back)
 
-    # Vertical Date of Issue strip (both label & value from JSON)
     iss_entry = lbls.get("date_of_issue") if isinstance(lbls, dict) else None
     iss_am_lbl = str((iss_entry or {}).get("am") or "የተሰጠበት ቀን").rstrip(":") + ":"
     iss_en_lbl = str((iss_entry or {}).get("en") or "Date of issue").rstrip(":") + ":"
-    if fields.get("date_of_issue_eth") or fields.get("date_of_issue"):
-        v_strip = Image.new("RGBA", (int(round(sy(560))), int(round(sx(48)))), (0, 0, 0, 0))
-        dv = ImageDraw.Draw(v_strip)
-        draw_text_fit(dv, iss_am_lbl, 4, int(round(sx(34))), sy(17.5), OLIVE, bold=True)
-        draw_text_fit(dv, fields.get("date_of_issue_eth", ""), sx(126), int(round(sx(34))), sy(17.5), INK, bold=True)
-        draw_text_fit(dv, iss_en_lbl, sx(280), int(round(sx(34))), sy(17.5), OLIVE, bold=True)
-        draw_text_fit(dv, fields.get("date_of_issue", ""), sx(426), int(round(sx(34))), sy(17.5), INK, bold=True)
-        v_rot = v_strip.rotate(90, expand=True)
-        front.alpha_composite(v_rot, (int(round(sx(5))), int(round(sy(22)))))
+    _draw_vertical_issue_strip(
+        front,
+        iss_am_lbl,
+        fields.get("date_of_issue_eth", ""),
+        iss_en_lbl,
+        fields.get("date_of_issue", ""),
+        OLIVE,
+        INK,
+        sx,
+        sy,
+        fs,
+    )
 
     cutout_mode = "none"
     t_cut0 = time.perf_counter()
     if portrait is not None:
         p_cut, cutout_mode = cutout_portrait_with_mode(portrait)
-        if mode.lower() == "bw":
-            alpha = p_cut.split()[-1]
-            p_cut = p_cut.convert("L").convert("RGBA")
-            p_cut.putalpha(alpha)
-
-        def paste_contain(dst: Image.Image, src: Image.Image, bx: int, by: int, bw: int, bh: int):
-            sw, sh = src.size
-            sc = min(bw / max(1, sw), bh / max(1, sh))
-            nw, nh = max(1, int(round(sw * sc))), max(1, int(round(sh * sc)))
-            rs = src.resize((nw, nh), Image.Resampling.BILINEAR)
-            ox = bx + (bw - nw) // 2
-            oy = by + (bh - nh)
-            dst.alpha_composite(rs, (ox, oy))
-
-        paste_contain(front, p_cut, int(round(sx(58))), int(round(sy(120))), int(round(sx(316))), int(round(sy(456))))
-        paste_contain(front, p_cut, int(round(sx(822))), int(round(sy(454))), int(round(sx(98))), int(round(sy(122))))
+        p_ready = _enhance_and_trim_portrait(p_cut, bw=(mode.lower() == "bw"))
+        _paste_portrait_bottom_contain(front, p_ready, int(round(sx(58))), int(round(sy(120))), int(round(sx(316))), int(round(sy(456))))
+        _paste_portrait_bottom_contain(front, p_ready, int(round(sx(822))), int(round(sy(454))), int(round(sx(98))), int(round(sy(122))))
     cutout_ms = int((time.perf_counter() - t_cut0) * 1000)
 
-    # FRONT: Labels + Values rendered from JSON at exact 1024x644 reference positions
-    draw_text_fit(df, _fmt_lbl(lbls, "full_name", "ሙሉ ስም", "Full Name"), sx(398), sy(152), sy(20), OLIVE, bold=lbl_bold, max_w=sx(520))
-    draw_text_fit(df, fields.get("full_name_am", ""), sx(398), sy(187), sy(25), INK, bold=True, max_w=sx(520))
-    draw_text_fit(df, fields.get("full_name_en", ""), sx(398), sy(222), sy(26), INK, bold=True, max_w=sx(520))
+    # FRONT: Labels + Values at EXACT Mini App app.js 1000x624 coordinates & fs() sizes
+    draw_text_fit(df, _fmt_lbl(lbls, "full_name", "ሙሉ ስም", "Full Name"), sx(398), sy(152), fs(20), OLIVE, bold=True, max_w=sx(520))
+    draw_text_fit(df, fields.get("full_name_am", ""), sx(398), sy(187), fs(25), INK, bold=True, max_w=sx(520))
+    draw_text_fit(df, fields.get("full_name_en", ""), sx(398), sy(222), fs(26), INK, bold=True, max_w=sx(520))
 
-    draw_text_fit(df, _fmt_lbl(lbls, "date_of_birth", "የትውልድ ቀን", "Date of Birth"), sx(398), sy(258), sy(20), OLIVE, bold=lbl_bold, max_w=sx(420))
+    draw_text_fit(df, _fmt_lbl(lbls, "date_of_birth", "የትውልድ ቀን", "Date of Birth"), sx(398), sy(258), fs(20), OLIVE, bold=True, max_w=sx(420))
     dob_txt = " | ".join([x for x in [fields.get("date_of_birth_eth", ""), fields.get("date_of_birth", "")] if x])
-    draw_text_fit(df, dob_txt, sx(398), sy(293), sy(25.5), INK, bold=True, max_w=sx(420))
+    draw_text_fit(df, dob_txt, sx(398), sy(293), fs(25.5), INK, bold=True, max_w=sx(420))
 
-    draw_text_fit(df, _fmt_lbl(lbls, "sex", "ጾታ", "Sex"), sx(398), sy(326), sy(20), OLIVE, bold=lbl_bold, max_w=sx(320))
+    draw_text_fit(df, _fmt_lbl(lbls, "sex", "ጾታ", "Sex"), sx(398), sy(326), fs(20), OLIVE, bold=True, max_w=sx(320))
     sex_txt = " | ".join([x for x in [fields.get("sex_am", ""), fields.get("sex", "")] if x])
-    draw_text_fit(df, sex_txt, sx(398), sy(359), sy(26), INK, bold=True, max_w=sx(320))
+    draw_text_fit(df, sex_txt, sx(398), sy(359), fs(26), INK, bold=True, max_w=sx(320))
 
-    draw_text_fit(df, _fmt_lbl(lbls, "date_of_expiry", "የሚያበቃበት ቀን", "Date of Expiry"), sx(398), sy(397), sy(20), OLIVE, bold=lbl_bold, max_w=sx(420))
+    draw_text_fit(df, _fmt_lbl(lbls, "date_of_expiry", "የሚያበቃበት ቀን", "Date of Expiry"), sx(398), sy(397), fs(20), OLIVE, bold=True, max_w=sx(420))
     exp_txt = " | ".join([x for x in [fields.get("expiry_date_eth", ""), fields.get("expiry_date", "")] if x])
-    draw_text_fit(df, exp_txt, sx(398), sy(430), sy(25.5), INK, bold=True, max_w=sx(420))
+    draw_text_fit(df, exp_txt, sx(398), sy(430), fs(25.5), INK, bold=True, max_w=sx(420))
 
     fan_lbl_entry = lbls.get("fan_number") if isinstance(lbls, dict) else None
     fan_am_parts = str((fan_lbl_entry or {}).get("am") or "ካርድ ቁጥር").split()
-    draw_text_fit(df, fan_am_parts[0] if len(fan_am_parts) >= 1 else "ካርድ", sx(397), sy(501), sy(21), OLIVE, bold=True, max_w=sx(46))
-    draw_text_fit(df, fan_am_parts[1] if len(fan_am_parts) >= 2 else "ቁጥር", sx(397), sy(529), sy(21), OLIVE, bold=True, max_w=sx(46))
-    draw_text_fit(df, str((fan_lbl_entry or {}).get("en") or "FAN"), sx(397), sy(557), sy(21), OLIVE, bold=True, max_w=sx(46))
+    draw_text_fit(df, fan_am_parts[0] if len(fan_am_parts) >= 1 else "ካርድ", sx(397), sy(501), fs(22), OLIVE, bold=True, max_w=sx(46))
+    draw_text_fit(df, fan_am_parts[1] if len(fan_am_parts) >= 2 else "ቁጥር", sx(397), sy(529), fs(22), OLIVE, bold=True, max_w=sx(46))
+    draw_text_fit(df, str((fan_lbl_entry or {}).get("en") or "FAN"), sx(397), sy(557), fs(22), OLIVE, bold=True, max_w=sx(46))
 
     fan_raw = re.sub(r"\D", "", fields.get("fan_number", "")) or "0000000000000000"
     fan_disp = " ".join(fan_raw[i : i + 4] for i in range(0, len(fan_raw), 4))
-    draw_text_fit(df, fan_disp, sx(450 + 134.5), sy(494), sy(21), INK, bold=True, align="center", max_w=sx(248))
-    draw_code128b(df, fan_raw, int(round(sx(462))), int(round(sy(504))), int(round(sx(246))), int(round(sy(62))), fill=INK)
+    _draw_justified_text(df, fan_disp, sx(462), sy(493), sx(246), fs(20.5), INK, bold=True)
+    draw_code128b(df, fan_raw, int(round(sx(462))), int(round(sy(504))), int(round(sx(246))), int(round(sy(64))), fill=INK)
 
-    # BACK: Labels + Values rendered from JSON at exact 1024x644 reference positions
-    draw_text_fit(db, _fmt_lbl(lbls, "phone_number", "ስልክ", "Phone Number"), sx(55), sy(66), sy(21), OLIVE_RGB, bold=lbl_bold, max_w=sx(384))
-    draw_text_fit(db, fields.get("phone_number", ""), sx(55), sy(100), sy(29), INK_RGB, bold=True, max_w=sx(384))
+    # BACK: Labels + Values at EXACT Mini App app.js 1000x624 coordinates & fs() sizes
+    draw_text_fit(db, _fmt_lbl(lbls, "phone_number", "ስልክ", "Phone Number"), sx(55), sy(66), fs(21), OLIVE_RGB, bold=True, max_w=sx(384))
+    draw_text_fit(db, fields.get("phone_number", ""), sx(55), sy(100), fs(29), INK_RGB, bold=True, max_w=sx(384))
 
     nat_entry = lbls.get("nationality") if isinstance(lbls, dict) else None
     nat_sub_am = str((nat_entry or {}).get("sub_am") or "በተገለጸው መሰረት").strip()
     nat_sub_en = str((nat_entry or {}).get("sub_en") or "Self Declared").strip()
-    draw_text_fit(db, _fmt_lbl(lbls, "nationality", "ዜግነት", "Nationality"), sx(55), sy(134), sy(21), OLIVE_RGB, bold=lbl_bold, max_w=sx(384))
-    draw_text_fit(db, f"({nat_sub_am} | {nat_sub_en})", sx(55), sy(155), sy(15.5), OLIVE_RGB, bold=lbl_bold, max_w=sx(384))
+    draw_text_fit(db, _fmt_lbl(lbls, "nationality", "ዜግነት", "Nationality"), sx(55), sy(134), fs(21), OLIVE_RGB, bold=True, max_w=sx(384))
+    draw_text_fit(db, f"({nat_sub_am} | {nat_sub_en})", sx(55), sy(155), fs(15.5), OLIVE_RGB, bold=True, max_w=sx(384))
     nat_txt = f"{fields.get('nationality_am', 'ኢትዮጵያዊ')} | {fields.get('nationality', 'Ethiopian')}"
-    draw_text_fit(db, nat_txt, sx(55), sy(187), sy(27), INK_RGB, bold=True, max_w=sx(384))
+    draw_text_fit(db, nat_txt, sx(55), sy(187), fs(27), INK_RGB, bold=True, max_w=sx(384))
 
     qx, qy, qw, qh = int(round(sx(467))), int(round(sy(48))), int(round(sx(477))), int(round(sy(476)))
     if qr_img is not None:
@@ -1057,44 +1348,25 @@ def render_id_card_pair(
         except Exception:
             pass
 
-    draw_text_fit(db, _fmt_lbl(lbls, "address", "አድራሻ", "Address"), sx(55), sy(224), sy(21), OLIVE_RGB, bold=lbl_bold, max_w=sx(384))
-    addr_pairs = [
-        (fields.get("region_am", ""), fields.get("region", "")),
-        (fields.get("zone_am", ""), fields.get("zone", "")),
-        (fields.get("woreda_am", ""), fields.get("woreda", "")),
-    ]
-    cur_y = 258.0
-    addr_sz = 27.5
-    for am_v, en_v in addr_pairs:
-        if am_v:
-            for ln in _wrap_text(db, am_v, int(round(sy(addr_sz))), sx(384), bold=True):
-                if cur_y <= 492:
-                    draw_text_fit(db, ln, sx(55), sy(cur_y), sy(addr_sz), INK_RGB, bold=True, max_w=sx(384))
-                cur_y += 28.0
-        if en_v:
-            for ln in _wrap_text(db, en_v, int(round(sy(addr_sz))), sx(384), bold=True):
-                if cur_y <= 492:
-                    draw_text_fit(db, ln, sx(55), sy(cur_y), sy(addr_sz), INK_RGB, bold=True, max_w=sx(384))
-                cur_y += 30.0
-        if am_v or en_v:
-            cur_y += 14.0
+    draw_text_fit(db, _fmt_lbl(lbls, "address", "አድራሻ", "Address"), sx(55), sy(224), fs(21), OLIVE_RGB, bold=True, max_w=sx(384))
+    _draw_back_address_block(db, fields, INK_RGB, sx, sy)
 
     fin_entry = lbls.get("fin_number") if isinstance(lbls, dict) else None
     fin_am_full = str((fin_entry or {}).get("am") or "ፋይዳ ልዩ ቁጥር").strip()
     fin_am_top = fin_am_full.split()[0] if fin_am_full else "ፋይዳ"
     fin_am_bot = " ".join(fin_am_full.split()[1:]) if len(fin_am_full.split()) > 1 else "ልዩ ቁጥር"
     fin_en_lbl = str((fin_entry or {}).get("en") or "FIN").strip()
-    draw_text_fit(db, fin_am_top, sx(82), sy(524), sy(10), INK_RGB, bold=True, align="center", max_w=sx(48))
-    draw_text_fit(db, fin_am_bot, sx(82), sy(537), sy(10), INK_RGB, bold=True, align="center", max_w=sx(48))
+    draw_text_fit(db, fin_am_top, sx(82), sy(524), fs(10), INK_RGB, bold=True, align="center", max_w=sx(48))
+    draw_text_fit(db, fin_am_bot, sx(82), sy(537), fs(10), INK_RGB, bold=True, align="center", max_w=sx(48))
     fin_digits = re.sub(r"\D", "", fields.get("id_number", ""))
     fin_disp = f"{fin_digits[:4]}-{fin_digits[4:8]}-{fin_digits[8:12]}" if len(fin_digits) == 12 else fields.get("id_number", "")
-    draw_text_fit(db, f"{fin_en_lbl} {fin_disp}".strip(), sx(118), sy(536), sy(22), INK_RGB, bold=True, max_w=sx(218))
+    draw_text_fit(db, f"{fin_en_lbl} {fin_disp}".strip(), sx(118), sy(536), fs(22), INK_RGB, bold=True, max_w=sx(218))
 
     sn_entry = lbls.get("serial_number") if isinstance(lbls, dict) else None
     sn_en_lbl = str((sn_entry or {}).get("en") or "SN").strip()
-    draw_text_fit(db, f"{sn_en_lbl} :", sx(778), sy(588), sy(17), OLIVE_RGB, bold=True, max_w=sx(42))
+    draw_text_fit(db, f"{sn_en_lbl} :", sx(778), sy(588), fs(17), OLIVE_RGB, bold=True, max_w=sx(42))
     sn_val = fields.get("serial_number") or _make_sn(fan_raw, fields.get("id_number", ""))
-    draw_text_fit(db, sn_val, sx(816), sy(589), sy(22), INK_RGB, bold=True, max_w=sx(140))
+    draw_text_fit(db, sn_val, sx(816), sy(589), fs(22), INK_RGB, bold=True, max_w=sx(140))
 
     pair = Image.new("RGB", (CW * 2 + GAP, CH), (255, 255, 255))
     pair.paste(front.convert("RGB"), (0, 0))
@@ -1127,7 +1399,7 @@ def health():
     return {
         "ok": True,
         "service": "fayda-render-api",
-        "version": "2.4.1",
+        "version": "2.4.3",
         "model": MODEL_NAME,
         "alpha_matting": ALPHA_MATTING,
         "post_process_mask": POST_PROCESS_MASK,
@@ -1136,6 +1408,8 @@ def health():
         "render_card_pack": True,
         "render_card_pack_tg": True,
         "render_card_pack_async": True,
+        "exact_miniapp_layout": True,
+        "coordinate_space": "1000x624",
         "pack_outputs": ["color_normal", "normal_grayscale", "a4_mirror_color", "a4_mirror_grayscale"],
         "ethiopic_font": bool(fonts.get("am_bold") or fonts.get("am_reg")),
         "cached_templates": sorted(_base_canvas_cache.keys()),
@@ -1201,8 +1475,8 @@ def build_empty_card_json(template_id: str = "1", mode: str = "color") -> Dict[s
         "template_id": "2" if str(template_id).strip() == "2" else "1",
         "mode": "bw" if str(mode).strip().lower() == "bw" else "color",
         "coordinate_space": {
-            "width": 1024,
-            "height": 644,
+            "width": 1000,
+            "height": 624,
             "origin": "top-left",
             "scale": CARD_SCALE,
         },
@@ -1965,6 +2239,7 @@ def render_id_card_from_json(
     template_id: Optional[str] = None,
     mode: Optional[str] = None,
     return_meta: bool = False,
+    label_color: str = "",
 ):
     """Stage 3: Render ID card strictly from validated JSON (labels + values + 1024x644 coordinates)."""
     validated = validate_card_json_for_render(card_json)
@@ -1978,6 +2253,7 @@ def render_id_card_from_json(
         mode=md,
         return_meta=return_meta,
         labels=validated["labels"],  # type: ignore[arg-type]
+        label_color=label_color,
     )
 
 
@@ -1996,7 +2272,7 @@ def _render_from_efayda_card_image(
     back_crop = rgb.crop((min(w - 1, w - half_w), 0, w, h))
 
     S = CARD_SCALE
-    CW, CH, GAP = int(round(1024 * S)), int(round(644 * S)), int(round(64 * S))
+    CW, CH, GAP, _sx, _sy, _fs = _card_geom()
     front_out = front_crop.resize((CW, CH), Image.Resampling.LANCZOS)
     back_out = back_crop.resize((CW, CH), Image.Resampling.LANCZOS)
 
@@ -2025,6 +2301,7 @@ def api_render_card_png(
     layout: str = Form("normal"),
     target_mb: float = Form(4.0),
     card_json_override: Optional[str] = Form(None),
+    label_color: str = Form(""),
     background_tasks: BackgroundTasks = None,
 ):
     t_req0 = time.perf_counter()
@@ -2088,10 +2365,10 @@ def api_render_card_png(
         try:
             norm_mode = "bw" if str(mode).strip().lower() in ("bw", "grayscale", "gray") else "color"
             if str(layout).strip().lower() in ("a4_mirrored", "a4_mirror", "a4"):
-                f_col, f_bw, b_rgb, meta = render_front_variants_and_back_from_json(card_json, portrait, qr_img, template_id=template)
+                f_col, f_bw, b_rgb, meta = render_front_variants_and_back_from_json(card_json, portrait, qr_img, template_id=template, label_color=label_color)
                 pair = build_a4_mirrored_sheet(f_bw if norm_mode == "bw" else f_col, b_rgb)
             else:
-                pair, meta = render_id_card_from_json(card_json, portrait, qr_img, template_id=template, mode=norm_mode, return_meta=True)
+                pair, meta = render_id_card_from_json(card_json, portrait, qr_img, template_id=template, mode=norm_mode, return_meta=True, label_color=label_color)
             out_bytes = _encode_png_fast(pair, target_mb=float(target_mb or 0.0))
             total_ms = int((time.perf_counter() - t_req0) * 1000)
             del pair, extracted_imgs
@@ -2255,14 +2532,14 @@ def build_a4_mirrored_sheet(front_rgb: Image.Image, back_rgb: Image.Image) -> Im
 
 
 def _apply_portrait_grayscale_on_front(front_rgb: Image.Image) -> Image.Image:
-    """Apply portrait-zone grayscale fallback on an already-rendered front card (matches web B&W profile)."""
+    """Apply portrait-zone grayscale fallback on an already-rendered front card (exact 1000x624 coords)."""
     out = front_rgb.copy()
     fw, fh = out.size
     for rx, ry, rw, rh in ((58, 120, 316, 456), (822, 454, 98, 122)):
-        x0 = max(0, int(round((rx / 1024.0) * fw)))
-        y0 = max(0, int(round((ry / 644.0) * fh)))
-        x1 = min(fw, int(round(((rx + rw) / 1024.0) * fw)))
-        y1 = min(fh, int(round(((ry + rh) / 644.0) * fh)))
+        x0 = max(0, int(round((rx / 1000.0) * fw)))
+        y0 = max(0, int(round((ry / 624.0) * fh)))
+        x1 = min(fw, int(round(((rx + rw) / 1000.0) * fw)))
+        y1 = min(fh, int(round(((ry + rh) / 624.0) * fh)))
         if x1 > x0 and y1 > y0:
             crop_g = out.crop((x0, y0, x1, y1)).convert("L").convert("RGB")
             out.paste(crop_g, (x0, y0))
@@ -2274,23 +2551,21 @@ def render_front_variants_and_back_from_json(
     portrait: Optional[Image.Image],
     qr_img: Optional[Image.Image],
     template_id: str = "1",
+    label_color: str = "",
 ) -> Tuple[Image.Image, Image.Image, Image.Image, Dict[str, object]]:
-    """Single-pass renderer: cuts out portrait ONCE and draws back ONCE; returns (front_color, front_gray, back_rgb, meta)."""
+    """Single-pass renderer using EXACT Mini App app.js 1000x624 coordinates & fs() sizing."""
     validated = validate_card_json_for_render(card_json)
     fields: Dict[str, str] = validated["values"]  # type: ignore[assignment]
     lbls: Dict[str, Dict[str, str]] = validated["labels"]  # type: ignore[assignment]
 
-    S = CARD_SCALE
-    CW, CH = int(round(1024 * S)), int(round(644 * S))
-    sx = lambda v: v * S
-    sy = lambda v: v * S
+    CW, CH, _GAP, sx, sy, fs = _card_geom()
 
     is_tpl2 = str(template_id).strip() == "2"
     INK = (11, 15, 20, 255)
     INK_RGB = (11, 15, 20)
-    OLIVE = (142, 159, 110, 255) if is_tpl2 else (180, 94, 42, 255)
-    OLIVE_RGB = OLIVE[:3]
-    lbl_bold = not is_tpl2
+    default_lc_rgb = (120, 123, 46) if is_tpl2 else (184, 112, 68)
+    OLIVE_RGB = _parse_hex_rgb(label_color, default_lc_rgb)
+    OLIVE = (OLIVE_RGB[0], OLIVE_RGB[1], OLIVE_RGB[2], 255)
 
     front_base, back_base = _get_baked_base_canvases(template_id)
     front_shell = front_base.copy()
@@ -2298,84 +2573,72 @@ def render_front_variants_and_back_from_json(
     df = ImageDraw.Draw(front_shell)
     db = ImageDraw.Draw(back)
 
-    # Vertical Date of Issue strip
     iss_entry = lbls.get("date_of_issue") if isinstance(lbls, dict) else None
     iss_am_lbl = str((iss_entry or {}).get("am") or "የተሰጠበት ቀን").rstrip(":") + ":"
     iss_en_lbl = str((iss_entry or {}).get("en") or "Date of issue").rstrip(":") + ":"
-    if fields.get("date_of_issue_eth") or fields.get("date_of_issue"):
-        v_strip = Image.new("RGBA", (int(round(sy(560))), int(round(sx(48)))), (0, 0, 0, 0))
-        dv = ImageDraw.Draw(v_strip)
-        draw_text_fit(dv, iss_am_lbl, 4, int(round(sx(34))), sy(17.5), OLIVE, bold=True)
-        draw_text_fit(dv, fields.get("date_of_issue_eth", ""), sx(126), int(round(sx(34))), sy(17.5), INK, bold=True)
-        draw_text_fit(dv, iss_en_lbl, sx(280), int(round(sx(34))), sy(17.5), OLIVE, bold=True)
-        draw_text_fit(dv, fields.get("date_of_issue", ""), sx(426), int(round(sx(34))), sy(17.5), INK, bold=True)
-        v_rot = v_strip.rotate(90, expand=True)
-        front_shell.alpha_composite(v_rot, (int(round(sx(5))), int(round(sy(22)))))
+    _draw_vertical_issue_strip(
+        front_shell,
+        iss_am_lbl,
+        fields.get("date_of_issue_eth", ""),
+        iss_en_lbl,
+        fields.get("date_of_issue", ""),
+        OLIVE,
+        INK,
+        sx,
+        sy,
+        fs,
+    )
 
-    # Front text + FAN barcode drawn ONCE onto shared front_shell
-    draw_text_fit(df, _fmt_lbl(lbls, "full_name", "ሙሉ ስም", "Full Name"), sx(398), sy(152), sy(20), OLIVE, bold=lbl_bold, max_w=sx(520))
-    draw_text_fit(df, fields.get("full_name_am", ""), sx(398), sy(187), sy(25), INK, bold=True, max_w=sx(520))
-    draw_text_fit(df, fields.get("full_name_en", ""), sx(398), sy(222), sy(26), INK, bold=True, max_w=sx(520))
+    draw_text_fit(df, _fmt_lbl(lbls, "full_name", "ሙሉ ስም", "Full Name"), sx(398), sy(152), fs(20), OLIVE, bold=True, max_w=sx(520))
+    draw_text_fit(df, fields.get("full_name_am", ""), sx(398), sy(187), fs(25), INK, bold=True, max_w=sx(520))
+    draw_text_fit(df, fields.get("full_name_en", ""), sx(398), sy(222), fs(26), INK, bold=True, max_w=sx(520))
 
-    draw_text_fit(df, _fmt_lbl(lbls, "date_of_birth", "የትውልድ ቀን", "Date of Birth"), sx(398), sy(258), sy(20), OLIVE, bold=lbl_bold, max_w=sx(420))
+    draw_text_fit(df, _fmt_lbl(lbls, "date_of_birth", "የትውልድ ቀን", "Date of Birth"), sx(398), sy(258), fs(20), OLIVE, bold=True, max_w=sx(420))
     dob_txt = " | ".join([x for x in [fields.get("date_of_birth_eth", ""), fields.get("date_of_birth", "")] if x])
-    draw_text_fit(df, dob_txt, sx(398), sy(293), sy(25.5), INK, bold=True, max_w=sx(420))
+    draw_text_fit(df, dob_txt, sx(398), sy(293), fs(25.5), INK, bold=True, max_w=sx(420))
 
-    draw_text_fit(df, _fmt_lbl(lbls, "sex", "ጾታ", "Sex"), sx(398), sy(326), sy(20), OLIVE, bold=lbl_bold, max_w=sx(320))
+    draw_text_fit(df, _fmt_lbl(lbls, "sex", "ጾታ", "Sex"), sx(398), sy(326), fs(20), OLIVE, bold=True, max_w=sx(320))
     sex_txt = " | ".join([x for x in [fields.get("sex_am", ""), fields.get("sex", "")] if x])
-    draw_text_fit(df, sex_txt, sx(398), sy(359), sy(26), INK, bold=True, max_w=sx(320))
+    draw_text_fit(df, sex_txt, sx(398), sy(359), fs(26), INK, bold=True, max_w=sx(320))
 
-    draw_text_fit(df, _fmt_lbl(lbls, "date_of_expiry", "የሚያበቃበት ቀን", "Date of Expiry"), sx(398), sy(397), sy(20), OLIVE, bold=lbl_bold, max_w=sx(420))
+    draw_text_fit(df, _fmt_lbl(lbls, "date_of_expiry", "የሚያበቃበት ቀን", "Date of Expiry"), sx(398), sy(397), fs(20), OLIVE, bold=True, max_w=sx(420))
     exp_txt = " | ".join([x for x in [fields.get("expiry_date_eth", ""), fields.get("expiry_date", "")] if x])
-    draw_text_fit(df, exp_txt, sx(398), sy(430), sy(25.5), INK, bold=True, max_w=sx(420))
+    draw_text_fit(df, exp_txt, sx(398), sy(430), fs(25.5), INK, bold=True, max_w=sx(420))
 
     fan_lbl_entry = lbls.get("fan_number") if isinstance(lbls, dict) else None
     fan_am_parts = str((fan_lbl_entry or {}).get("am") or "ካርድ ቁጥር").split()
-    draw_text_fit(df, fan_am_parts[0] if len(fan_am_parts) >= 1 else "ካርድ", sx(397), sy(501), sy(21), OLIVE, bold=True, max_w=sx(46))
-    draw_text_fit(df, fan_am_parts[1] if len(fan_am_parts) >= 2 else "ቁጥር", sx(397), sy(529), sy(21), OLIVE, bold=True, max_w=sx(46))
-    draw_text_fit(df, str((fan_lbl_entry or {}).get("en") or "FAN"), sx(397), sy(557), sy(21), OLIVE, bold=True, max_w=sx(46))
+    draw_text_fit(df, fan_am_parts[0] if len(fan_am_parts) >= 1 else "ካርድ", sx(397), sy(501), fs(22), OLIVE, bold=True, max_w=sx(46))
+    draw_text_fit(df, fan_am_parts[1] if len(fan_am_parts) >= 2 else "ቁጥር", sx(397), sy(529), fs(22), OLIVE, bold=True, max_w=sx(46))
+    draw_text_fit(df, str((fan_lbl_entry or {}).get("en") or "FAN"), sx(397), sy(557), fs(22), OLIVE, bold=True, max_w=sx(46))
 
     fan_raw = re.sub(r"\D", "", fields.get("fan_number", "")) or "0000000000000000"
     fan_disp = " ".join(fan_raw[i : i + 4] for i in range(0, len(fan_raw), 4))
-    draw_text_fit(df, fan_disp, sx(450 + 134.5), sy(494), sy(21), INK, bold=True, align="center", max_w=sx(248))
-    draw_code128b(df, fan_raw, int(round(sx(462))), int(round(sy(504))), int(round(sx(246))), int(round(sy(62))), fill=INK)
+    _draw_justified_text(df, fan_disp, sx(462), sy(493), sx(246), fs(20.5), INK, bold=True)
+    draw_code128b(df, fan_raw, int(round(sx(462))), int(round(sy(504))), int(round(sx(246))), int(round(sy(64))), fill=INK)
 
-    # Portrait cutout ONCE -> paste color onto front_col and grayscale onto front_gray
     front_col = front_shell.copy()
     front_gray = front_shell
     cutout_mode = "none"
     t_cut0 = time.perf_counter()
     if portrait is not None:
         p_cut, cutout_mode = cutout_portrait_with_mode(portrait)
-        alpha = p_cut.split()[-1]
-        p_bw = p_cut.convert("L").convert("RGBA")
-        p_bw.putalpha(alpha)
-
-        def paste_contain(dst: Image.Image, src: Image.Image, bx: int, by: int, bw: int, bh: int):
-            sw, sh = src.size
-            sc = min(bw / max(1, sw), bh / max(1, sh))
-            nw, nh = max(1, int(round(sw * sc))), max(1, int(round(sh * sc)))
-            rs = src.resize((nw, nh), Image.Resampling.BILINEAR)
-            ox = bx + (bw - nw) // 2
-            oy = by + (bh - nh)
-            dst.alpha_composite(rs, (ox, oy))
-
-        for dst_im, src_p in ((front_col, p_cut), (front_gray, p_bw)):
-            paste_contain(dst_im, src_p, int(round(sx(58))), int(round(sy(120))), int(round(sx(316))), int(round(sy(456))))
-            paste_contain(dst_im, src_p, int(round(sx(822))), int(round(sy(454))), int(round(sx(98))), int(round(sy(122))))
+        p_col = _enhance_and_trim_portrait(p_cut, bw=False)
+        p_bw = _enhance_and_trim_portrait(p_cut, bw=True)
+        for dst_im, src_p in ((front_col, p_col), (front_gray, p_bw)):
+            _paste_portrait_bottom_contain(dst_im, src_p, int(round(sx(58))), int(round(sy(120))), int(round(sx(316))), int(round(sy(456))))
+            _paste_portrait_bottom_contain(dst_im, src_p, int(round(sx(822))), int(round(sy(454))), int(round(sx(98))), int(round(sy(122))))
     cutout_ms = int((time.perf_counter() - t_cut0) * 1000)
 
-    # BACK card drawn ONCE
-    draw_text_fit(db, _fmt_lbl(lbls, "phone_number", "ስልክ", "Phone Number"), sx(55), sy(66), sy(21), OLIVE_RGB, bold=lbl_bold, max_w=sx(384))
-    draw_text_fit(db, fields.get("phone_number", ""), sx(55), sy(100), sy(29), INK_RGB, bold=True, max_w=sx(384))
+    draw_text_fit(db, _fmt_lbl(lbls, "phone_number", "ስልክ", "Phone Number"), sx(55), sy(66), fs(21), OLIVE_RGB, bold=True, max_w=sx(384))
+    draw_text_fit(db, fields.get("phone_number", ""), sx(55), sy(100), fs(29), INK_RGB, bold=True, max_w=sx(384))
 
     nat_entry = lbls.get("nationality") if isinstance(lbls, dict) else None
     nat_sub_am = str((nat_entry or {}).get("sub_am") or "በተገለጸው መሰረት").strip()
     nat_sub_en = str((nat_entry or {}).get("sub_en") or "Self Declared").strip()
-    draw_text_fit(db, _fmt_lbl(lbls, "nationality", "ዜግነት", "Nationality"), sx(55), sy(134), sy(21), OLIVE_RGB, bold=lbl_bold, max_w=sx(384))
-    draw_text_fit(db, f"({nat_sub_am} | {nat_sub_en})", sx(55), sy(155), sy(15.5), OLIVE_RGB, bold=lbl_bold, max_w=sx(384))
+    draw_text_fit(db, _fmt_lbl(lbls, "nationality", "ዜግነት", "Nationality"), sx(55), sy(134), fs(21), OLIVE_RGB, bold=True, max_w=sx(384))
+    draw_text_fit(db, f"({nat_sub_am} | {nat_sub_en})", sx(55), sy(155), fs(15.5), OLIVE_RGB, bold=True, max_w=sx(384))
     nat_txt = f"{fields.get('nationality_am', 'ኢትዮጵያዊ')} | {fields.get('nationality', 'Ethiopian')}"
-    draw_text_fit(db, nat_txt, sx(55), sy(187), sy(27), INK_RGB, bold=True, max_w=sx(384))
+    draw_text_fit(db, nat_txt, sx(55), sy(187), fs(27), INK_RGB, bold=True, max_w=sx(384))
 
     qx, qy, qw, qh = int(round(sx(467))), int(round(sy(48))), int(round(sx(477))), int(round(sy(476)))
     if qr_img is not None:
@@ -2391,44 +2654,25 @@ def render_front_variants_and_back_from_json(
         except Exception:
             pass
 
-    draw_text_fit(db, _fmt_lbl(lbls, "address", "አድራሻ", "Address"), sx(55), sy(224), sy(21), OLIVE_RGB, bold=lbl_bold, max_w=sx(384))
-    addr_pairs = [
-        (fields.get("region_am", ""), fields.get("region", "")),
-        (fields.get("zone_am", ""), fields.get("zone", "")),
-        (fields.get("woreda_am", ""), fields.get("woreda", "")),
-    ]
-    cur_y = 258.0
-    addr_sz = 27.5
-    for am_v, en_v in addr_pairs:
-        if am_v:
-            for ln in _wrap_text(db, am_v, int(round(sy(addr_sz))), sx(384), bold=True):
-                if cur_y <= 492:
-                    draw_text_fit(db, ln, sx(55), sy(cur_y), sy(addr_sz), INK_RGB, bold=True, max_w=sx(384))
-                cur_y += 28.0
-        if en_v:
-            for ln in _wrap_text(db, en_v, int(round(sy(addr_sz))), sx(384), bold=True):
-                if cur_y <= 492:
-                    draw_text_fit(db, ln, sx(55), sy(cur_y), sy(addr_sz), INK_RGB, bold=True, max_w=sx(384))
-                cur_y += 30.0
-        if am_v or en_v:
-            cur_y += 14.0
+    draw_text_fit(db, _fmt_lbl(lbls, "address", "አድራሻ", "Address"), sx(55), sy(224), fs(21), OLIVE_RGB, bold=True, max_w=sx(384))
+    _draw_back_address_block(db, fields, INK_RGB, sx, sy)
 
     fin_entry = lbls.get("fin_number") if isinstance(lbls, dict) else None
     fin_am_full = str((fin_entry or {}).get("am") or "ፋይዳ ልዩ ቁጥር").strip()
     fin_am_top = fin_am_full.split()[0] if fin_am_full else "ፋይዳ"
     fin_am_bot = " ".join(fin_am_full.split()[1:]) if len(fin_am_full.split()) > 1 else "ልዩ ቁጥር"
     fin_en_lbl = str((fin_entry or {}).get("en") or "FIN").strip()
-    draw_text_fit(db, fin_am_top, sx(82), sy(524), sy(10), INK_RGB, bold=True, align="center", max_w=sx(48))
-    draw_text_fit(db, fin_am_bot, sx(82), sy(537), sy(10), INK_RGB, bold=True, align="center", max_w=sx(48))
+    draw_text_fit(db, fin_am_top, sx(82), sy(524), fs(10), INK_RGB, bold=True, align="center", max_w=sx(48))
+    draw_text_fit(db, fin_am_bot, sx(82), sy(537), fs(10), INK_RGB, bold=True, align="center", max_w=sx(48))
     fin_digits = re.sub(r"\D", "", fields.get("id_number", ""))
     fin_disp = f"{fin_digits[:4]}-{fin_digits[4:8]}-{fin_digits[8:12]}" if len(fin_digits) == 12 else fields.get("id_number", "")
-    draw_text_fit(db, f"{fin_en_lbl} {fin_disp}".strip(), sx(118), sy(536), sy(22), INK_RGB, bold=True, max_w=sx(218))
+    draw_text_fit(db, f"{fin_en_lbl} {fin_disp}".strip(), sx(118), sy(536), fs(22), INK_RGB, bold=True, max_w=sx(218))
 
     sn_entry = lbls.get("serial_number") if isinstance(lbls, dict) else None
     sn_en_lbl = str((sn_entry or {}).get("en") or "SN").strip()
-    draw_text_fit(db, f"{sn_en_lbl} :", sx(778), sy(588), sy(17), OLIVE_RGB, bold=True, max_w=sx(42))
+    draw_text_fit(db, f"{sn_en_lbl} :", sx(778), sy(588), fs(17), OLIVE_RGB, bold=True, max_w=sx(42))
     sn_val = fields.get("serial_number") or _make_sn(fan_raw, fields.get("id_number", ""))
-    draw_text_fit(db, sn_val, sx(816), sy(589), sy(22), INK_RGB, bold=True, max_w=sx(140))
+    draw_text_fit(db, sn_val, sx(816), sy(589), fs(22), INK_RGB, bold=True, max_w=sx(140))
 
     return front_col.convert("RGB"), front_gray.convert("RGB"), back, {
         "cutout_mode": cutout_mode,
@@ -2441,7 +2685,7 @@ def render_front_variants_and_back_from_json(
 
 def _compose_side_by_side(front_rgb: Image.Image, back_rgb: Image.Image) -> Image.Image:
     cw, ch = front_rgb.size
-    gap = int(round(64 * CARD_SCALE))
+    gap = int(round(cw * 0.07))  # Exact 168 / 2400 = 0.070 Mini App gutter ratio
     pair = Image.new("RGB", (cw * 2 + gap, ch), (255, 255, 255))
     pair.paste(front_rgb, (0, 0))
     pair.paste(back_rgb, (cw + gap, 0))
@@ -2581,8 +2825,7 @@ def _execute_card_pack_pipeline(
             w, h = rgb.size
             gap_est = int(round(w * 0.018))
             half_w = max(1, (w - gap_est) // 2)
-            S = CARD_SCALE
-            CW, CH = int(round(1024 * S)), int(round(644 * S))
+            CW, CH, _GAP, _sx, _sy, _fs = _card_geom()
             front_col = rgb.crop((0, 0, half_w, h)).resize((CW, CH), Image.Resampling.LANCZOS)
             back_rgb = rgb.crop((min(w - 1, w - half_w), 0, w, h)).resize((CW, CH), Image.Resampling.LANCZOS)
             if str(template).strip() == "2":
@@ -2649,7 +2892,7 @@ def _execute_card_pack_pipeline(
             gc.collect()
             return {
                 "ok": True,
-                "version": "2.4.1",
+                "version": "2.4.3",
                 "name": disp_name,
                 "fcn": str(meta.get("fcn") or ""),
                 "cutout_mode": str(meta.get("cutout_mode") or "none"),
@@ -2999,6 +3242,6 @@ def api_render_card_pack_async(
     return {
         "ok": True,
         "accepted": True,
-        "version": "2.4.1",
+        "version": "2.4.3",
         "job_id": job_id,
     }

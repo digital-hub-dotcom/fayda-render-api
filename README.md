@@ -1,4 +1,4 @@
-# Fayda Render API (`fayda-render-api` v2.4.1)
+# Fayda Render API (`fayda-render-api` v2.4.3)
 
 Docker-ready FastAPI service for **FaydaPass** portrait cutout (`/api/remove`), JSON-first card extraction (`/api/extract-card-json`), single PNG rendering (`/api/render-card-png`), and single-pass **4-Output Pack rendering with direct Telegram delivery** (`/api/render-card-pack`).
 
