@@ -56,7 +56,7 @@ POST_PROCESS_MASK = os.getenv("POST_PROCESS_MASK", "0").strip() == "1"
 FORCE_REMBG = os.getenv("FORCE_REMBG", "0").strip() == "1"
 HERE = Path(__file__).resolve().parent
 
-app = FastAPI(title="Fayda Render API", version="2.4.3")
+app = FastAPI(title="Fayda Render API", version="2.4.5")
 app.add_middleware(
     CORSMiddleware,
     allow_origins=["*"],
@@ -293,6 +293,29 @@ def _parse_hex_rgb(hex_str: str, fallback: Tuple[int, int, int]) -> Tuple[int, i
     return fallback
 
 
+_fayda_wordmark_cache: Dict[Tuple[int, int, int, int, int], Image.Image] = {}
+
+
+def _get_tinted_fayda_wordmark(rgb: Tuple[int, int, int], w: int, h: int) -> Optional[Image.Image]:
+    """Recolor the Fayda Amharic wordmark ("ፋይዳ") to the exact selected Field Label Color (#b87044 / #787b2e),
+    preserving its crisp anti-aliased alpha channel."""
+    key = (int(rgb[0]), int(rgb[1]), int(rgb[2]), int(w), int(h))
+    hit = _fayda_wordmark_cache.get(key)
+    if hit is not None:
+        return hit
+    raw_im = _load_asset("fayda_wordmark.png")
+    if raw_im is None:
+        return None
+    resized = raw_im.convert("RGBA").resize((max(1, int(w)), max(1, int(h))), Image.Resampling.LANCZOS)
+    _, _, _, alpha_ch = resized.split()
+    solid = Image.new("RGBA", resized.size, (key[0], key[1], key[2], 255))
+    solid.putalpha(alpha_ch)
+    if len(_fayda_wordmark_cache) > 12:
+        _fayda_wordmark_cache.clear()
+    _fayda_wordmark_cache[key] = solid
+    return solid
+
+
 def _draw_justified_text(
     draw: ImageDraw.ImageDraw,
     text: str,
@@ -334,14 +357,15 @@ def _draw_vertical_issue_strip(
     sy,
     fs,
 ) -> None:
-    """Exact parity with app.js:
+    """Exact parity with Mini App app.js:
     cf.translate(sx(39), sy(582)); cf.rotate(-Math.PI/2); cf.font = F(18, '800');
-    'የተሰጠበት ቀን:' at 0, eth at sx(126), 'Date of issue:' at sx(280), gc at sx(426)."""
+    'የተሰጠበት ቀን:' at 0, eth at sx(126), 'Date of issue:' at sx(280), gc at sx(426).
+    Uses strip_w = sy(560) so paste_y >= 0 always and text sits cleanly at x_norm=24..39, y_norm=42..582."""
     if not iss_eth_val and not iss_gc_val:
         return
-    strip_w = max(10, int(round(sx(585))))
-    strip_h = max(10, int(round(sx(48))))
-    base_y = int(round(sx(34)))
+    strip_w = max(10, int(round(sy(560))))
+    strip_h = max(10, int(round(sx(56))))
+    base_y = int(round(sx(39)))
     v_strip = Image.new("RGBA", (strip_w, strip_h), (0, 0, 0, 0))
     dv = ImageDraw.Draw(v_strip)
     f_sz = fs(18)
@@ -350,9 +374,61 @@ def _draw_vertical_issue_strip(
     draw_text_fit(dv, iss_en_lbl, sx(280), base_y, f_sz, lc_rgba, bold=True)
     draw_text_fit(dv, iss_gc_val, sx(426), base_y, f_sz, ink_rgba, bold=True)
     v_rot = v_strip.rotate(90, expand=True)
-    paste_x = int(round(sx(39))) - base_y
-    paste_y = int(round(sy(582))) - (strip_w - 1)
+    # Local (lx, base_y) maps to rotated (base_y, strip_w - 1 - lx).
+    # paste_x = 0 -> baseline lands at exact sx(39); paste_y = sy(582) - (strip_w - 1) > 0 always!
+    paste_x = max(0, int(round(sx(39))) - base_y)
+    paste_y = max(0, int(round(sy(582))) - (strip_w - 1))
     front.alpha_composite(v_rot, (paste_x, paste_y))
+
+
+def _draw_text_canvas_maxw(
+    dst_img: Image.Image,
+    text: str,
+    x: float,
+    y: float,
+    size: float,
+    fill: Tuple[int, int, int],
+    max_w: float,
+    bold: bool = True,
+) -> None:
+    """Exact HTML5 Canvas ctx.fillText(text, x, y, maxW) behavior:
+    keeps full vertical font height (`size`) and horizontally compresses ONLY width when natural width > max_w."""
+    s = str(text or "").strip()
+    if not s:
+        return
+    sz = max(10, int(round(size)))
+    tmp_d = ImageDraw.Draw(Image.new("RGBA", (1, 1)))
+    nat_w = _measure_mixed(tmp_d, s, sz, bold=bold)
+    if nat_w <= 1.0:
+        return
+    pad_x = 4
+    base_y = int(round(sz * 1.15))
+    strip_h = max(sz + 8, int(round(sz * 1.65)))
+    strip_w = max(8, int(round(nat_w)) + pad_x * 2)
+    rgba_fill = (fill[0], fill[1], fill[2], 255)
+    strip = Image.new("RGBA", (strip_w, strip_h), (0, 0, 0, 0))
+    ds = ImageDraw.Draw(strip)
+    cx = float(pad_x)
+    for seg, is_eth in _split_script_runs(s):
+        fnt = _get_font(sz, bold=bold, ethiopic=is_eth)
+        ds.text((cx, base_y), seg, fill=rgba_fill, font=fnt, anchor="ls")
+        cx += ds.textlength(seg, font=fnt)
+
+    # Crop exact drawn horizontal ink span then scale width to max_w only if wider
+    if nat_w > max_w and max_w > 10:
+        target_w = max(8, int(round(max_w)))
+        inner = strip.crop((pad_x, 0, min(strip_w, pad_x + int(round(nat_w)) + 2), strip_h))
+        inner = inner.resize((target_w, strip_h), Image.Resampling.LANCZOS)
+        paste_x = int(round(x))
+    else:
+        inner = strip
+        paste_x = int(round(x)) - pad_x
+
+    paste_y = int(round(y)) - base_y
+    if dst_img.mode == "RGBA":
+        dst_img.alpha_composite(inner, (max(0, paste_x), max(0, paste_y)))
+    else:
+        dst_img.paste(inner, (max(0, paste_x), max(0, paste_y)), inner)
 
 
 def _wrap_addr_word_or_char(draw: ImageDraw.ImageDraw, text: str, sz_px: int, max_w: float) -> List[str]:
@@ -755,6 +831,80 @@ def _gc_to_ec(year: int, month: int, day: int) -> str:
     return f"{ec_y}/{ec_m:02d}/{ec_d:02d}"
 
 
+def _ec_to_gc(ec_y: int, ec_m: int, ec_d: int) -> str:
+    """Exact inverse of _gc_to_ec (Ethiopian Calendar -> Gregorian YYYY/Mon/DD)."""
+    if ec_y < 1900 or ec_y > 2100 or ec_m < 1 or ec_m > 13 or ec_d < 1 or ec_d > 30:
+        return ""
+    j = 1723856 + 365 * ec_y + (ec_y // 4) + 30 * (ec_m - 1) + (ec_d - 1)
+    f = j + 1401 + (((4 * j + 274277) // 146097) * 3) // 4 - 38
+    e = 4 * f + 3
+    g = (e % 1461) // 4
+    h = 5 * g + 2
+    gd = (h % 153) // 5 + 1
+    gm = ((h // 153 + 2) % 12) + 1
+    gy = (e // 1461) - 4716 + (12 + 2 - gm) // 12
+    return f"{gy}/{_MONTHS[gm - 1]}/{gd:02d}"
+
+
+def _reconcile_ec_gc_pair(ec_raw: str, gc_raw: str, min_gc_year: int) -> Tuple[str, str]:
+    """Ensure EC & GC dates are a consistent 7-8 year Ethiopian/Gregorian pair (never e.g. 2019/Apr/16 for GC)."""
+    ec = str(ec_raw or "").strip()
+    gc = _fmt_gc_date(gc_raw) if gc_raw else ""
+
+    def _parse_ec_ymd(s: str):
+        m = re.match(r"^(20\d{2})/(\d{1,2})/(\d{1,2})$", s.strip())
+        if m:
+            return int(m.group(1)), int(m.group(2)), int(m.group(3))
+        m2 = re.match(r"^(\d{1,2})/(\d{1,2})/(20\d{2})$", s.strip())
+        if m2:
+            return int(m2.group(3)), int(m2.group(2)), int(m2.group(1))
+        return None
+
+    def _parse_gc_ymd(s: str):
+        m = re.match(r"^(20\d{2})/([A-Za-z]{3}|\d{1,2})/(\d{1,2})$", s.strip())
+        if not m:
+            return None
+        gy = int(m.group(1))
+        mo_s = m.group(2)
+        if mo_s.isdigit():
+            gm = int(mo_s)
+        else:
+            ml = [x.lower() for x in _MONTHS]
+            if mo_s.lower() not in ml:
+                return None
+            gm = ml.index(mo_s.lower()) + 1
+        gd = int(m.group(3))
+        if 1 <= gm <= 12 and 1 <= gd <= 31:
+            return gy, gm, gd
+        return None
+
+    ec_p = _parse_ec_ymd(ec)
+    gc_p = _parse_gc_ymd(gc)
+
+    # Reject GC date if its year is impossibly low (actually an EC date misparsed as GC!)
+    if gc_p and gc_p[0] < min_gc_year:
+        if not ec_p and gc_p[0] >= min_gc_year - 9:
+            ec_p = gc_p
+            ec = f"{ec_p[0]}/{ec_p[1]:02d}/{ec_p[2]:02d}"
+        gc_p = None
+        gc = ""
+
+    if ec_p and gc_p:
+        diff = gc_p[0] - ec_p[0]
+        if diff not in (7, 8):
+            # Trust valid GC if >= min_gc_year, otherwise compute GC from EC
+            if gc_p[0] >= min_gc_year:
+                ec = _gc_to_ec(*gc_p)
+            else:
+                gc = _ec_to_gc(*ec_p)
+    elif ec_p and not gc_p:
+        gc = _ec_to_gc(*ec_p)
+    elif gc_p and not ec_p:
+        ec = _gc_to_ec(*gc_p)
+
+    return ec, gc
+
+
 _DEMO_FANS = {"0000111122223333", "0000000000000000", "1111222233334444"}
 _DEMO_FINS = {"000011112222", "000000000000"}
 _DEMO_PHONES = {"0911223344", "0900000000"}
@@ -850,8 +1000,8 @@ def parse_fayda_pdf_text(full_text: str) -> Dict[str, str]:
     # 2. FIN (12 digits): prefer labeled FIN, skip sample/demo FINs like 0000-1111-2222
     fin_labeled = [f"{m.group(1)}{m.group(2)}{m.group(3)}" for m in re.finditer(r"\bFIN\s*[:\-]?\s*(\d{4})[\s\-]?(\d{4})[\s\-]?(\d{4})(?!\d)", flat, re.I)]
     fin_unlabeled = [f"{m.group(1)}{m.group(2)}{m.group(3)}" for m in re.finditer(r"(?<!\d)(\d{4})[\s\-](\d{4})[\s\-](\d{4})(?!\d)", flat)]
-    real_fins = [f for f in (fin_labeled + fin_unlabeled) if f not in _DEMO_FINS and f != out["fan_number"][:12]]
-    chosen_fin = real_fins[-1] if real_fins else (fin_labeled[-1] if fin_labeled else (fin_unlabeled[-1] if fin_unlabeled else ""))
+    real_fins = [f for f in (fin_labeled + fin_unlabeled) if f not in _DEMO_FINS and (not out["fan_number"] or f != out["fan_number"][:12])]
+    chosen_fin = real_fins[-1] if real_fins else (fin_labeled[-1] if (fin_labeled and fin_labeled[-1] not in _DEMO_FINS) else "")
     if len(chosen_fin) == 12:
         out["id_number"] = f"{chosen_fin[:4]}-{chosen_fin[4:8]}-{chosen_fin[8:12]}"
 
@@ -1180,11 +1330,7 @@ def _get_baked_base_canvases(template_id: str) -> Tuple[Image.Image, Image.Image
             (int(round(sx(774) - r_nid * 0.96)), int(round(sy(58) - r_nid * 0.96))),
         )
 
-    fayda_im = _load_asset("fayda_wordmark.png")
-    if fayda_im is not None:
-        fw_src = _tint_rgba(fayda_im, (138, 134, 73), strength=0.92) if is_tpl2 else fayda_im
-        fw_im = fw_src.resize((int(round(sx(156))), int(round(sy(62)))), Image.Resampling.LANCZOS)
-        front.alpha_composite(fw_im, (int(round(sx(791))), int(round(sy(382)))))
+    # Fayda Amharic wordmark ("ፋይዳ") is composited dynamically in the active Field Label Color (#b87044 / #787b2e)
 
     df = ImageDraw.Draw(front)
     draw_text_fit(df, "ብሔራዊ መታወቂያ", sx(884), sy(50), fs(17.5), TEAL, bold=True, align="center", max_w=sx(166))
@@ -1214,15 +1360,15 @@ def _get_baked_base_canvases(template_id: str) -> Tuple[Image.Image, Image.Image
         fill=(136, 136, 136),
         width=max(1, int(round(1.5 * (CW / 2400.0)))),
     )
-    draw_text_fit(
-        db,
+    _draw_text_canvas_maxw(
+        back_rgb,
         "ይህ መታወቂያ ጠፍቶ ካገኛችሁት በአቅራቢያዎ ላለ ፖሊስ ጣቢያ ወይም ለተቋሙ ያስረክቡ። ለተጨማሪ 9779 ላይ ይደውሉ ወይም id.et/cardprint ይጎብኙ።",
-        sx(55), sy(577), fs(12.2), (17, 24, 39), bold=True, max_w=sx(692),
+        sx(55), sy(577), fs(12.2), (17, 24, 39), max_w=sx(692), bold=True,
     )
-    draw_text_fit(
-        db,
+    _draw_text_canvas_maxw(
+        back_rgb,
         "If lost and found, please return to nearby police station or to the institution. Call 9779 or visit id.et/cardprint for more.",
-        sx(55), sy(597), fs(12.2), (17, 24, 39), bold=True, max_w=sx(692),
+        sx(55), sy(597), fs(12.2), (17, 24, 39), max_w=sx(692), bold=True,
     )
     db.rounded_rectangle(
         [int(round(sx(764))), int(round(sy(564))), int(round(sx(764 + 200))), int(round(sy(564 + 36)))],
@@ -1293,6 +1439,11 @@ def render_id_card_pair(
         _paste_portrait_bottom_contain(front, p_ready, int(round(sx(58))), int(round(sy(120))), int(round(sx(316))), int(round(sy(456))))
         _paste_portrait_bottom_contain(front, p_ready, int(round(sx(822))), int(round(sy(454))), int(round(sx(98))), int(round(sy(122))))
     cutout_ms = int((time.perf_counter() - t_cut0) * 1000)
+
+    # Fayda Amharic logo ("ፋይዳ") tinted to exact Field Label Color (#b87044 / #787b2e)
+    fw_tinted = _get_tinted_fayda_wordmark(OLIVE_RGB, int(round(sx(156))), int(round(sy(62))))
+    if fw_tinted is not None:
+        front.alpha_composite(fw_tinted, (int(round(sx(791))), int(round(sy(382)))))
 
     # FRONT: Labels + Values at EXACT Mini App app.js 1000x624 coordinates & fs() sizes
     draw_text_fit(df, _fmt_lbl(lbls, "full_name", "ሙሉ ስም", "Full Name"), sx(398), sy(152), fs(20), OLIVE, bold=True, max_w=sx(520))
@@ -1399,7 +1550,7 @@ def health():
     return {
         "ok": True,
         "service": "fayda-render-api",
-        "version": "2.4.3",
+        "version": "2.4.5",
         "model": MODEL_NAME,
         "alpha_matting": ALPHA_MATTING,
         "post_process_mask": POST_PROCESS_MASK,
@@ -2064,6 +2215,12 @@ def extract_fayda_json_from_bytes(
     else:
         media["source_type"] = "text_pdf"
 
+    # Reconcile EC/GC pairs so single-date OCR hits never leak an EC year (e.g. 2019/Apr/16) into GC!
+    iss_ec, iss_gc = _reconcile_ec_gc_pair(values.get("date_of_issue_eth", ""), values.get("date_of_issue", ""), min_gc_year=2023)
+    exp_ec, exp_gc = _reconcile_ec_gc_pair(values.get("expiry_date_eth", ""), values.get("expiry_date", ""), min_gc_year=2031)
+    values["date_of_issue_eth"], values["date_of_issue"] = iss_ec, iss_gc
+    values["expiry_date_eth"], values["expiry_date"] = exp_ec, exp_gc
+
     # Fallback to today / today+8y (matching Mini App app.js) only if Issue or Expiry date was not readable
     now_dt = datetime.datetime.now(datetime.timezone(datetime.timedelta(hours=3)))
     if not values.get("date_of_issue"):
@@ -2589,7 +2746,11 @@ def render_front_variants_and_back_from_json(
         fs,
     )
 
-    draw_text_fit(df, _fmt_lbl(lbls, "full_name", "ሙሉ ስም", "Full Name"), sx(398), sy(152), fs(20), OLIVE, bold=True, max_w=sx(520))
+    fw_tinted = _get_tinted_fayda_wordmark(OLIVE_RGB, int(round(sx(156))), int(round(sy(62))))
+    if fw_tinted is not None:
+        front_shell.alpha_composite(fw_tinted, (int(round(sx(791))), int(round(sy(382)))))
+
+        draw_text_fit(df, _fmt_lbl(lbls, "full_name", "ሙሉ ስም", "Full Name"), sx(398), sy(152), fs(20), OLIVE, bold=True, max_w=sx(520))
     draw_text_fit(df, fields.get("full_name_am", ""), sx(398), sy(187), fs(25), INK, bold=True, max_w=sx(520))
     draw_text_fit(df, fields.get("full_name_en", ""), sx(398), sy(222), fs(26), INK, bold=True, max_w=sx(520))
 
@@ -2799,6 +2960,7 @@ def _execute_card_pack_pipeline(
     caption_prefix: str = "",
     status_msg_id: int = 0,
     t_req0: Optional[float] = None,
+    label_color: str = "",
 ):
     """Memory-safe single-pass 4-output pipeline (frees large PDF/fzImg buffers before building A4 sheets)."""
     t0 = t_req0 if t_req0 is not None else time.perf_counter()
@@ -2844,6 +3006,7 @@ def _execute_card_pack_pipeline(
                 portrait,  # type: ignore[arg-type]
                 qr_img,    # type: ignore[arg-type]
                 template_id=template,
+                label_color=label_color,
             )
             del portrait, qr_img
 
@@ -2892,7 +3055,7 @@ def _execute_card_pack_pipeline(
             gc.collect()
             return {
                 "ok": True,
-                "version": "2.4.3",
+                "version": "2.4.5",
                 "name": disp_name,
                 "fcn": str(meta.get("fcn") or ""),
                 "cutout_mode": str(meta.get("cutout_mode") or "none"),
@@ -2938,6 +3101,7 @@ def api_render_card_pack(
     tg_chat_id: str = Form(""),
     caption_prefix: str = Form(""),
     status_msg_id: int = Form(0),
+    label_color: str = Form(""),
     background_tasks: BackgroundTasks = None,
 ):
     """Sync threadpool route (never blocks /health): accepts PDF file -> generates & sends all 4 PNGs."""
@@ -2955,6 +3119,7 @@ def api_render_card_pack(
             caption_prefix=caption_prefix,
             status_msg_id=int(status_msg_id or 0),
             t_req0=t_req0,
+            label_color=label_color,
         )
         if background_tasks is not None:
             background_tasks.add_task(gc.collect)
@@ -2976,6 +3141,7 @@ def api_render_card_pack_tg(
     base_name: str = Form(""),
     caption_prefix: str = Form(""),
     status_msg_id: int = Form(0),
+    label_color: str = Form(""),
     background_tasks: BackgroundTasks = None,
 ):
     """Direct Telegram file_id handoff: Render downloads the PDF straight from Telegram,
@@ -3006,6 +3172,7 @@ def api_render_card_pack_tg(
             caption_prefix=caption_prefix,
             status_msg_id=mid,
             t_req0=t_req0,
+            label_color=label_color,
         )
         if background_tasks is not None:
             background_tasks.add_task(gc.collect)
@@ -3138,6 +3305,7 @@ def _run_async_pack_job(job: Dict[str, object]) -> None:
             caption_prefix=str(job.get("caption_prefix") or ""),
             status_msg_id=mid,
             t_req0=t0,
+            label_color=str(job.get("label_color") or ""),
         )
         job["pdf_bytes"] = None
 
@@ -3205,6 +3373,7 @@ def api_render_card_pack_async(
     rate: float = Form(10.0),
     fcn: str = Form(""),
     flow: str = Form("pdf"),
+    label_color: str = Form(""),
 ):
     """Accepts either tg_file_id OR an uploaded PDF file, starts a daemon worker thread,
     and returns 202 Accepted immediately (<50ms) so Supabase Edge Function never times out."""
@@ -3236,12 +3405,13 @@ def api_render_card_pack_async(
         "rate": float(rate or 10.0),
         "fcn": fcn.strip(),
         "flow": flow.strip() or "pdf",
+        "label_color": label_color.strip(),
     }
     th = threading.Thread(target=_run_async_pack_job, args=(job,), daemon=True)
     th.start()
     return {
         "ok": True,
         "accepted": True,
-        "version": "2.4.3",
+        "version": "2.4.5",
         "job_id": job_id,
     }
