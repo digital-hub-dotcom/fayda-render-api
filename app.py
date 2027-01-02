@@ -56,7 +56,7 @@ POST_PROCESS_MASK = os.getenv("POST_PROCESS_MASK", "0").strip() == "1"
 FORCE_REMBG = os.getenv("FORCE_REMBG", "0").strip() == "1"
 HERE = Path(__file__).resolve().parent
 
-app = FastAPI(title="Fayda Render API", version="2.4.5")
+app = FastAPI(title="Fayda Render API", version="2.4.8")
 app.add_middleware(
     CORSMiddleware,
     allow_origins=["*"],
@@ -743,6 +743,7 @@ def cutout_portrait(img: Image.Image) -> Image.Image:
 # PNG File Size Fitting + Padding (exact target MB via valid fAYd chunk)
 # ---------------------------------------------------------------------------
 def pad_png_bytes(png_bytes: bytes, target_bytes: int) -> bytes:
+    """Fast, low-RAM PNG padding to exact target_bytes using a valid ancillary fAYd chunk."""
     if not target_bytes or len(png_bytes) >= target_bytes:
         return png_bytes
     if len(png_bytes) < 33 or png_bytes[:4] != b"\x89PNG" or png_bytes[-8:-4] != b"IEND":
@@ -751,11 +752,25 @@ def pad_png_bytes(png_bytes: bytes, target_bytes: int) -> bytes:
     need = target_bytes - len(png_bytes)
     if need <= 12:
         return png_bytes
-    data = b"\x00" * (need - 12)
+    data_len = need - 12
     chunk_type = b"fAYd"
-    crc = zlib.crc32(chunk_type + data) & 0xFFFFFFFF
-    chunk = struct.pack(">I", len(data)) + chunk_type + data + struct.pack(">I", crc)
-    return png_bytes[:iend_pos] + chunk + png_bytes[iend_pos:]
+    crc = zlib.crc32(chunk_type) & 0xFFFFFFFF
+    z_block = b"\x00" * 65536
+    rem = data_len
+    while rem >= 65536:
+        crc = zlib.crc32(z_block, crc) & 0xFFFFFFFF
+        rem -= 65536
+    if rem > 0:
+        crc = zlib.crc32(b"\x00" * rem, crc) & 0xFFFFFFFF
+    out = bytearray(target_bytes)
+    out[:iend_pos] = png_bytes[:iend_pos]
+    out[iend_pos : iend_pos + 4] = struct.pack(">I", data_len)
+    out[iend_pos + 4 : iend_pos + 8] = chunk_type
+    # Bytes [iend_pos+8 : iend_pos+8+data_len] are already zero-initialized in bytearray!
+    crc_pos = iend_pos + 8 + data_len
+    out[crc_pos : crc_pos + 4] = struct.pack(">I", crc)
+    out[crc_pos + 4 :] = png_bytes[iend_pos:]
+    return bytes(out)
 
 
 def encode_png_exact_target(im: Image.Image, target_bytes: int) -> bytes:
@@ -1274,28 +1289,150 @@ LAYOUT_BOXES_NORM1000: Dict[str, Dict[str, List[int]]] = {
 }
 
 
+_ALL_12_TEMPLATE_PALS: Dict[str, Tuple[str, str, str, str]] = {
+    "1":  ("#b5ede0", "#c4f1e4", "#d2f2df", "#aee6d9"),
+    "2":  ("#d6f4ec", "#f5f9dc", "#faf5cf", "#d2f0e6"),
+    "3":  ("#d5ebe8", "#e8f3f0", "#eef3e6", "#d2e8e4"),
+    "4":  ("#d2f2ea", "#eaf8f2", "#eef7e1", "#ceeee5"),
+    "5":  ("#9ee8cc", "#d8f5d2", "#eef5b8", "#a8e6cc"),
+    "6":  ("#8ec3ba", "#c7d4b3", "#d4c89a", "#8dbdb4"),
+    "7":  ("#ccebe5", "#e7f3eb", "#f2f2dc", "#cbe8e1"),
+    "8":  ("#c5e9d9", "#dff3e4", "#e3f2d5", "#c2e6d6"),
+    "9":  ("#b8e6f0", "#dcf5ee", "#e6f5d4", "#a9dce8"),
+    "10": ("#d8f0d8", "#f7f3c6", "#fae4a8", "#bfe5d5"),
+    "11": ("#a8e4c8", "#dff5d8", "#f3eab4", "#9ad9c2"),
+    "12": ("#baede2", "#c4eedf", "#d6eeda", "#c4ecd1"),
+}
+
+
+def _norm_template_id(template_id: object) -> str:
+    s = str(template_id or "1").strip()
+    m = re.search(r"(\d+)", s)
+    if m:
+        n = int(m.group(1))
+        if 1 <= n <= 12:
+            return str(n)
+    return "1"
+
+
+def _parse_bool_flag(val: object) -> bool:
+    if isinstance(val, bool):
+        return val
+    return str(val or "").strip().lower() in ("1", "true", "yes", "on")
+
+
+def _build_tinted_master_bg(
+    master_im: Image.Image,
+    pal: Tuple[str, str, str, str],
+    cw: int,
+    ch: int,
+    is_back: bool = False,
+) -> Image.Image:
+    """Exact HTML5 Canvas drawGuillocheBg() parity for Templates 2..11:
+    multiply(0.72) + screen(0.28) diagonal linear gradient over master security art."""
+    base = master_im.convert("RGB").resize((cw, ch), Image.Resampling.LANCZOS)
+    arr = np.asarray(base, dtype=np.float32) / 255.0
+
+    xs = np.linspace(0.0, float(cw), cw, dtype=np.float32)
+    ys = np.linspace(0.0, float(ch), ch, dtype=np.float32)
+    denom = float(cw * cw + ch * ch)
+    t = np.clip((xs[None, :] * float(cw) + ys[:, None] * float(ch)) / denom, 0.0, 1.0)
+
+    c0 = np.array(_parse_hex_rgb(pal[0], (205, 236, 225)), dtype=np.float32) / 255.0
+    c1 = np.array(_parse_hex_rgb(pal[1], (227, 245, 236)), dtype=np.float32) / 255.0
+    c2 = np.array(_parse_hex_rgb(pal[2], (230, 243, 216)), dtype=np.float32) / 255.0
+    c3 = np.array(_parse_hex_rgb(pal[3], (202, 232, 223)), dtype=np.float32) / 255.0
+
+    if not is_back:
+        m1 = t <= 0.45
+        m2 = (t > 0.45) & (t <= 0.75)
+        w1 = np.clip(t / 0.45, 0.0, 1.0)[..., None]
+        w2 = np.clip((t - 0.45) / 0.30, 0.0, 1.0)[..., None]
+        w3 = np.clip((t - 0.75) / 0.25, 0.0, 1.0)[..., None]
+        grad = np.where(m1[..., None], c0 + (c1 - c0) * w1,
+               np.where(m2[..., None], c1 + (c2 - c1) * w2,
+                                       c2 + (c3 - c2) * w3))
+    else:
+        m1 = t <= 0.5
+        w1 = np.clip(t / 0.5, 0.0, 1.0)[..., None]
+        w2 = np.clip((t - 0.5) / 0.5, 0.0, 1.0)[..., None]
+        grad = np.where(m1[..., None], c0 + (c1 - c0) * w1, c1 + (c3 - c1) * w2)
+
+    after_mul = arr * (1.0 - 0.72) + (arr * grad) * 0.72
+    scr = 1.0 - (1.0 - after_mul) * (1.0 - grad)
+    out = after_mul * (1.0 - 0.28) + scr * 0.28
+    out_u8 = np.clip(np.rint(out * 255.0), 0, 255).astype(np.uint8)
+    return Image.fromarray(out_u8, mode="RGB").convert("RGBA")
+
+
+_white_halo_cache: Dict[Tuple[int, int], Image.Image] = {}
+
+
+def _draw_white_photo_halo(front_rgba: Image.Image, sx, sy) -> None:
+    """Exact HTML5 Canvas White Photo Halo radial gradient behind left portrait:
+    center=(sx(216), sy(358)), r0=sx(30), r1=sx(215), alpha 0.96 -> 0.82 (@0.58) -> 0.0 (@1.0)."""
+    cw, ch = front_rgba.size
+    key = (cw, ch)
+    halo_im = _white_halo_cache.get(key)
+    if halo_im is None:
+        cx, cy = float(sx(216)), float(sy(358))
+        r0, r1 = float(sx(30)), float(sx(215))
+        x0 = max(0, int(np.floor(cx - r1)))
+        y0 = max(0, int(np.floor(cy - r1)))
+        x1 = min(cw, int(np.ceil(cx + r1)))
+        y1 = min(ch, int(np.ceil(cy + r1)))
+        bw, bh = max(1, x1 - x0), max(1, y1 - y0)
+        xs = np.arange(x0, x1, dtype=np.float32) - cx
+        ys = np.arange(y0, y1, dtype=np.float32) - cy
+        dist = np.sqrt(xs[None, :] ** 2 + ys[:, None] ** 2)
+        t = np.clip((dist - r0) / max(1.0, r1 - r0), 0.0, 1.0)
+        alpha_f = np.where(
+            t <= 0.58,
+            0.96 + (0.82 - 0.96) * (t / 0.58),
+            0.82 * (1.0 - (t - 0.58) / 0.42),
+        )
+        alpha_f = np.where(dist > r1, 0.0, np.clip(alpha_f, 0.0, 1.0))
+        rgba = np.zeros((bh, bw, 4), dtype=np.uint8)
+        rgba[:, :, 0:3] = 255
+        rgba[:, :, 3] = np.clip(np.rint(alpha_f * 255.0), 0, 255).astype(np.uint8)
+        full = Image.new("RGBA", (cw, ch), (0, 0, 0, 0))
+        full.paste(Image.fromarray(rgba, mode="RGBA"), (x0, y0))
+        if len(_white_halo_cache) > 2:
+            _white_halo_cache.clear()
+        _white_halo_cache[key] = full
+        halo_im = full
+    front_rgba.alpha_composite(halo_im)
+
+
 def _get_baked_base_canvases(template_id: str) -> Tuple[Image.Image, Image.Image]:
-    """Build & cache static front (RGBA) and back (RGB) graphics, emblems, boxes, and headers once at startup
-    using the EXACT Mini App app.js 1000x624 coordinate system and fs(sz) = sz * 1.12 * (CW / 1000) sizing."""
-    key = "2" if str(template_id).strip() == "2" else "1"
+    """Build & cache static front (RGBA) and back (RGB) graphics, emblems, boxes, and headers
+    for ALL 12 Mini App templates (1..12) using exact 1000x624 coordinates & fs() sizing."""
+    key = _norm_template_id(template_id)
     cached = _base_canvas_cache.get(key)
     if cached is not None:
         return cached
 
     CW, CH, _GAP, sx, sy, fs = _card_geom()
-    is_tpl2 = key == "2"
-
+    is_tpl2 = False
     INK = (11, 15, 20, 255)
-    TEAL = (15, 95, 107, 255) if is_tpl2 else (11, 79, 100, 255)
+    TEAL = (11, 79, 100, 255)
 
-    front_bg = _load_asset("template_1_front_clean.jpg")
-    back_bg = _load_asset("template_1_back_clean.jpg")
-    front = front_bg.resize((CW, CH), Image.Resampling.LANCZOS) if front_bg else Image.new("RGBA", (CW, CH), (188, 238, 214, 255))
-    back = back_bg.resize((CW, CH), Image.Resampling.LANCZOS) if back_bg else Image.new("RGBA", (CW, CH), (179, 224, 206, 255))
-
-    if is_tpl2:
-        front = ImageEnhance.Brightness(front).enhance(1.03)
-        back = ImageEnhance.Contrast(back).enhance(1.04)
+    if key == "1":
+        front_bg = _load_asset("template_1_front_clean.jpg")
+        back_bg = _load_asset("template_1_back_clean.jpg")
+        front = front_bg.resize((CW, CH), Image.Resampling.LANCZOS) if front_bg else Image.new("RGBA", (CW, CH), (188, 238, 214, 255))
+        back = back_bg.resize((CW, CH), Image.Resampling.LANCZOS) if back_bg else Image.new("RGBA", (CW, CH), (179, 224, 206, 255))
+    elif key == "12":
+        front_bg = _load_asset("template_12_front_clean.jpg") or _load_asset("template_1_front_clean.jpg")
+        back_bg = _load_asset("template_12_back_clean.jpg") or _load_asset("template_1_back_clean.jpg")
+        front = front_bg.resize((CW, CH), Image.Resampling.LANCZOS) if front_bg else Image.new("RGBA", (CW, CH), (186, 237, 226, 255))
+        back = back_bg.resize((CW, CH), Image.Resampling.LANCZOS) if back_bg else Image.new("RGBA", (CW, CH), (196, 238, 223, 255))
+    else:
+        pal = _ALL_12_TEMPLATE_PALS.get(key, _ALL_12_TEMPLATE_PALS["1"])
+        mf = _load_asset("master_front_art.jpg") or _load_asset("template_1_front_clean.jpg")
+        mb = _load_asset("master_back_art.jpg") or _load_asset("template_1_back_clean.jpg")
+        front = _build_tinted_master_bg(mf, pal, CW, CH, is_back=False) if mf else Image.new("RGBA", (CW, CH), (188, 238, 214, 255))
+        back = _build_tinted_master_bg(mb, pal, CW, CH, is_back=True) if mb else Image.new("RGBA", (CW, CH), (179, 224, 206, 255))
 
     star_im = _load_asset("star_watermark_v411.png")
     if star_im is not None:
@@ -1376,6 +1513,8 @@ def _get_baked_base_canvases(template_id: str) -> Tuple[Image.Image, Image.Image
         fill=(255, 255, 255),
     )
 
+    if len(_base_canvas_cache) >= 6:
+        _base_canvas_cache.clear()
     _base_canvas_cache[key] = (front, back_rgb)
     return front, back_rgb
 
@@ -1398,13 +1537,14 @@ def render_id_card_pair(
     return_meta: bool = False,
     labels: Optional[Dict[str, Dict[str, str]]] = None,
     label_color: str = "",
+    white_halo: bool = False,
 ):
     CW, CH, GAP, sx, sy, fs = _card_geom()
 
     is_tpl2 = str(template_id).strip() == "2"
     INK = (11, 15, 20, 255)
     INK_RGB = (11, 15, 20)
-    default_lc_rgb = (120, 123, 46) if is_tpl2 else (184, 112, 68)
+    default_lc_rgb = (184, 112, 68)
     OLIVE_RGB = _parse_hex_rgb(label_color, default_lc_rgb)
     OLIVE = (OLIVE_RGB[0], OLIVE_RGB[1], OLIVE_RGB[2], 255)
     lbls = labels or {}
@@ -1430,6 +1570,9 @@ def render_id_card_pair(
         sy,
         fs,
     )
+
+    if white_halo:
+        _draw_white_photo_halo(front, sx, sy)
 
     cutout_mode = "none"
     t_cut0 = time.perf_counter()
@@ -1550,7 +1693,7 @@ def health():
     return {
         "ok": True,
         "service": "fayda-render-api",
-        "version": "2.4.5",
+        "version": "2.4.8",
         "model": MODEL_NAME,
         "alpha_matting": ALPHA_MATTING,
         "post_process_mask": POST_PROCESS_MASK,
@@ -1559,11 +1702,15 @@ def health():
         "render_card_pack": True,
         "render_card_pack_tg": True,
         "render_card_pack_async": True,
+        "render_card_pack_batch_async": True,
+        "default_target_mb_per_pdf": 4,
         "exact_miniapp_layout": True,
         "coordinate_space": "1000x624",
         "pack_outputs": ["color_normal", "normal_grayscale", "a4_mirror_color", "a4_mirror_grayscale"],
         "ethiopic_font": bool(fonts.get("am_bold") or fonts.get("am_reg")),
         "cached_templates": sorted(_base_canvas_cache.keys()),
+        "all_12_templates": True,
+        "white_halo_supported": True,
         "scipy_fast_cutout": _scipy_bin_prop is not None,
         "pdfplumber_enabled": _pdfplumber is not None,
         "tesseract_enabled": bool(shutil.which("tesseract")),
@@ -2397,6 +2544,7 @@ def render_id_card_from_json(
     mode: Optional[str] = None,
     return_meta: bool = False,
     label_color: str = "",
+    white_halo: bool = False,
 ):
     """Stage 3: Render ID card strictly from validated JSON (labels + values + 1024x644 coordinates)."""
     validated = validate_card_json_for_render(card_json)
@@ -2459,6 +2607,7 @@ def api_render_card_png(
     target_mb: float = Form(4.0),
     card_json_override: Optional[str] = Form(None),
     label_color: str = Form(""),
+    white_halo: str = Form("0"),
     background_tasks: BackgroundTasks = None,
 ):
     t_req0 = time.perf_counter()
@@ -2647,7 +2796,7 @@ def _safe_file_stem(raw_name: str, fallback: str = "Fayda") -> str:
 def _encode_png_fast(im: Image.Image, target_mb: float = 0.0) -> bytes:
     """Encode crisp lossless RGB PNG fast (compress_level=1); pad only when target_mb > 0."""
     if target_mb and target_mb > 0:
-        target_bytes = int(max(1.0, min(25.0, float(target_mb))) * 1024 * 1024)
+        target_bytes = int(round(max(1.0, min(40.0, float(target_mb))) * 1024 * 1024))
         return encode_png_exact_target(im, target_bytes)
     buf = io.BytesIO()
     im.save(buf, format="PNG", compress_level=1)
@@ -2688,6 +2837,48 @@ def build_a4_mirrored_sheet(front_rgb: Image.Image, back_rgb: Image.Image) -> Im
     return sheet
 
 
+def build_a4_multi_sheet(pairs: List[Tuple[Image.Image, Image.Image]], mirrored: bool = True) -> Image.Image:
+    """Build 300 DPI A4 PVC sheet (2480x3508) with 1..5 ID cards stacked in Rows 1..5.
+    mirrored=True: Mirrored BACK on Left, Mirrored FRONT on Right (PVC heat-transfer).
+    mirrored=False: Normal FRONT on Left, Normal BACK on Right."""
+    A4W, A4H = 2480, 3508
+    sheet = Image.new("RGB", (A4W, A4H), (255, 255, 255))
+    valid = [(f, b) for (f, b) in (pairs or [])[:5] if f is not None and b is not None]
+    if not valid:
+        return sheet
+    cw, ch = valid[0][0].size
+    pad_x, pad_top, pad_bot, col_gap = 120, 0, 110, 110
+    max_card_w = (A4W - pad_x * 2 - col_gap) // 2
+    avail_h = A4H - pad_top - pad_bot
+    slot_step = avail_h // 5
+    draw_h = min(int(round(max_card_w * (ch / max(1.0, float(cw))))), slot_step - 18)
+    draw_w = int(round(draw_h * (cw / max(1.0, float(ch)))))
+    total_row_w = draw_w * 2 + col_gap
+    start_x = (A4W - total_row_w) // 2
+    left_x = start_x
+    right_x = start_x + draw_w + col_gap
+
+    d = ImageDraw.Draw(sheet)
+    tick = 7
+    mark = (203, 213, 225)
+    for row_idx, (front_rgb, back_rgb) in enumerate(valid):
+        ry = pad_top + row_idx * slot_step
+        for bx in (left_x, right_x):
+            d.line([(bx - 3, ry + tick), (bx - 3, ry), (bx + tick, ry)], fill=mark, width=1)
+            d.line([(bx + draw_w - tick, ry), (bx + draw_w + 3, ry), (bx + draw_w + 3, ry + tick)], fill=mark, width=1)
+            d.line([(bx - 3, ry + draw_h - tick), (bx - 3, ry + draw_h + 2), (bx + tick, ry + draw_h + 2)], fill=mark, width=1)
+            d.line([(bx + draw_w - tick, ry + draw_h + 2), (bx + draw_w + 3, ry + draw_h + 2), (bx + draw_w + 3, ry + draw_h - tick)], fill=mark, width=1)
+        if mirrored:
+            left_im = ImageOps.mirror(back_rgb).resize((draw_w, draw_h), Image.Resampling.BILINEAR)
+            right_im = ImageOps.mirror(front_rgb).resize((draw_w, draw_h), Image.Resampling.BILINEAR)
+        else:
+            left_im = front_rgb.resize((draw_w, draw_h), Image.Resampling.BILINEAR)
+            right_im = back_rgb.resize((draw_w, draw_h), Image.Resampling.BILINEAR)
+        sheet.paste(left_im, (left_x, ry))
+        sheet.paste(right_im, (right_x, ry))
+    return sheet
+
+
 def _apply_portrait_grayscale_on_front(front_rgb: Image.Image) -> Image.Image:
     """Apply portrait-zone grayscale fallback on an already-rendered front card (exact 1000x624 coords)."""
     out = front_rgb.copy()
@@ -2709,6 +2900,7 @@ def render_front_variants_and_back_from_json(
     qr_img: Optional[Image.Image],
     template_id: str = "1",
     label_color: str = "",
+    white_halo: bool = False,
 ) -> Tuple[Image.Image, Image.Image, Image.Image, Dict[str, object]]:
     """Single-pass renderer using EXACT Mini App app.js 1000x624 coordinates & fs() sizing."""
     validated = validate_card_json_for_render(card_json)
@@ -2720,7 +2912,7 @@ def render_front_variants_and_back_from_json(
     is_tpl2 = str(template_id).strip() == "2"
     INK = (11, 15, 20, 255)
     INK_RGB = (11, 15, 20)
-    default_lc_rgb = (120, 123, 46) if is_tpl2 else (184, 112, 68)
+    default_lc_rgb = (184, 112, 68)
     OLIVE_RGB = _parse_hex_rgb(label_color, default_lc_rgb)
     OLIVE = (OLIVE_RGB[0], OLIVE_RGB[1], OLIVE_RGB[2], 255)
 
@@ -2779,6 +2971,10 @@ def render_front_variants_and_back_from_json(
 
     front_col = front_shell.copy()
     front_gray = front_shell
+    if white_halo:
+        _draw_white_photo_halo(front_col, sx, sy)
+        _draw_white_photo_halo(front_gray, sx, sy)
+
     cutout_mode = "none"
     t_cut0 = time.perf_counter()
     if portrait is not None:
@@ -2929,7 +3125,7 @@ def _send_png_to_telegram(bot_token: str, chat_id: str, filename: str, png_bytes
             method="POST",
         )
         try:
-            with urllib.request.urlopen(req, timeout=35) as resp:
+            with urllib.request.urlopen(req, timeout=90) as resp:
                 j = json.loads(resp.read().decode("utf-8", errors="replace"))
                 if j and j.get("ok"):
                     fid = str(((j.get("result") or {}).get("document") or {}).get("file_id") or "")
@@ -2961,6 +3157,7 @@ def _execute_card_pack_pipeline(
     status_msg_id: int = 0,
     t_req0: Optional[float] = None,
     label_color: str = "",
+    white_halo: bool = False,
 ):
     """Memory-safe single-pass 4-output pipeline (frees large PDF/fzImg buffers before building A4 sheets)."""
     t0 = t_req0 if t_req0 is not None else time.perf_counter()
@@ -2972,7 +3169,7 @@ def _execute_card_pack_pipeline(
         raise HTTPException(status_code=400, detail="Valid Fayda PDF file required")
 
     if direct_tg and status_msg_id:
-        _tg_edit_status(bot_tok, chat_id, status_msg_id, "⏳ Step 2/3: Extracting ID fields & rendering 4 HD PNGs…")
+        _tg_edit_status(bot_tok, chat_id, status_msg_id, "⏳ Step 2/3")
 
     if not _render_lock.acquire(timeout=25):
         raise HTTPException(status_code=503, detail="Render worker busy, please retry.")
@@ -3007,6 +3204,7 @@ def _execute_card_pack_pipeline(
                 qr_img,    # type: ignore[arg-type]
                 template_id=template,
                 label_color=label_color,
+                white_halo=white_halo,
             )
             del portrait, qr_img
 
@@ -3055,7 +3253,7 @@ def _execute_card_pack_pipeline(
             gc.collect()
             return {
                 "ok": True,
-                "version": "2.4.5",
+                "version": "2.4.8",
                 "name": disp_name,
                 "fcn": str(meta.get("fcn") or ""),
                 "cutout_mode": str(meta.get("cutout_mode") or "none"),
@@ -3102,6 +3300,7 @@ def api_render_card_pack(
     caption_prefix: str = Form(""),
     status_msg_id: int = Form(0),
     label_color: str = Form(""),
+    white_halo: str = Form("0"),
     background_tasks: BackgroundTasks = None,
 ):
     """Sync threadpool route (never blocks /health): accepts PDF file -> generates & sends all 4 PNGs."""
@@ -3120,6 +3319,7 @@ def api_render_card_pack(
             status_msg_id=int(status_msg_id or 0),
             t_req0=t_req0,
             label_color=label_color,
+            white_halo=_parse_bool_flag(white_halo),
         )
         if background_tasks is not None:
             background_tasks.add_task(gc.collect)
@@ -3142,6 +3342,7 @@ def api_render_card_pack_tg(
     caption_prefix: str = Form(""),
     status_msg_id: int = Form(0),
     label_color: str = Form(""),
+    white_halo: str = Form("0"),
     background_tasks: BackgroundTasks = None,
 ):
     """Direct Telegram file_id handoff: Render downloads the PDF straight from Telegram,
@@ -3173,6 +3374,7 @@ def api_render_card_pack_tg(
             status_msg_id=mid,
             t_req0=t_req0,
             label_color=label_color,
+            white_halo=_parse_bool_flag(white_halo),
         )
         if background_tasks is not None:
             background_tasks.add_task(gc.collect)
@@ -3306,6 +3508,7 @@ def _run_async_pack_job(job: Dict[str, object]) -> None:
             status_msg_id=mid,
             t_req0=t0,
             label_color=str(job.get("label_color") or ""),
+            white_halo=_parse_bool_flag(job.get("white_halo")),
         )
         job["pdf_bytes"] = None
 
@@ -3374,6 +3577,7 @@ def api_render_card_pack_async(
     fcn: str = Form(""),
     flow: str = Form("pdf"),
     label_color: str = Form(""),
+    white_halo: str = Form("0"),
 ):
     """Accepts either tg_file_id OR an uploaded PDF file, starts a daemon worker thread,
     and returns 202 Accepted immediately (<50ms) so Supabase Edge Function never times out."""
@@ -3406,12 +3610,326 @@ def api_render_card_pack_async(
         "fcn": fcn.strip(),
         "flow": flow.strip() or "pdf",
         "label_color": label_color.strip(),
+        "white_halo": _parse_bool_flag(white_halo),
     }
     th = threading.Thread(target=_run_async_pack_job, args=(job,), daemon=True)
     th.start()
     return {
         "ok": True,
         "accepted": True,
-        "version": "2.4.5",
+        "version": "2.4.8",
         "job_id": job_id,
+    }
+
+
+# ---------------------------------------------------------------------------
+# Multi-PDF Batch Async Worker (v2.4.6):
+#   - Accepts 1..15 Telegram PDFs (chunked into sheets of up to 5 IDs per A4)
+#   - File size scales linearly: 4 MB per PDF (1 PDF = 4 MB, 2 = 8 MB, ..., 5 PDFs = 20 MB!)
+#   - Memory-safe: extracts & renders one PDF at a time with gc.collect() between PDFs
+# ---------------------------------------------------------------------------
+def _render_single_pdf_bytes_to_cards(
+    raw: bytes,
+    filename_hint: str,
+    template: str = "1",
+    label_color: str = "",
+    white_halo: bool = False,
+) -> Tuple[Image.Image, Image.Image, Image.Image, Dict[str, object]]:
+    assets = extract_pdf_assets_from_bytes(raw)
+    sheet_img = assets.get("sheet")
+    portrait = assets.get("portrait")
+    qr_img = assets.get("qr")
+    if sheet_img is not None:
+        rgb = sheet_img.convert("RGB")  # type: ignore[union-attr]
+        w, h = rgb.size
+        gap_est = int(round(w * 0.018))
+        half_w = max(1, (w - gap_est) // 2)
+        CW, CH, _GAP, _sx, _sy, _fs = _card_geom()
+        front_col = rgb.crop((0, 0, half_w, h)).resize((CW, CH), Image.Resampling.LANCZOS)
+        back_rgb = rgb.crop((min(w - 1, w - half_w), 0, w, h)).resize((CW, CH), Image.Resampling.LANCZOS)
+        if str(template).strip() == "2":
+            front_col = ImageEnhance.Brightness(front_col).enhance(1.03)
+            back_rgb = ImageEnhance.Contrast(back_rgb).enhance(1.04)
+        front_gray = _apply_portrait_grayscale_on_front(front_col)
+        meta: Dict[str, object] = {
+            "name": re.sub(r"\.(?:pdf|png|jpe?g)$", "", filename_hint or "Fayda", flags=re.I).strip() or "Fayda",
+            "fcn": "",
+            "cutout_mode": "card-sheet-passthrough",
+        }
+        del rgb, sheet_img
+        return front_col, front_gray, back_rgb, meta
+
+    card_json = extract_fayda_json_from_bytes(raw, template_id=template, mode="color", assets=assets)
+    assets.clear()
+    gc.collect()
+    front_col, front_gray, back_rgb, meta = render_front_variants_and_back_from_json(
+        card_json,
+        portrait,  # type: ignore[arg-type]
+        qr_img,    # type: ignore[arg-type]
+        template_id=template,
+        label_color=label_color,
+        white_halo=white_halo,
+    )
+    del portrait, qr_img
+    return front_col, front_gray, back_rgb, meta
+
+
+def _run_async_batch_pack_job(job: Dict[str, object]) -> None:
+    job_id = str(job["job_id"])
+    bot_tok = str(job["tg_bot_token"])
+    chat_id = str(job["tg_chat_id"])
+    mid = int(job.get("status_msg_id") or 0)
+    cb_url = str(job.get("callback_url") or "").strip()
+    tg_files: List[Dict[str, str]] = list(job.get("tg_files") or [])  # type: ignore[arg-type]
+    template = str(job.get("template") or "1")
+    label_color = str(job.get("label_color") or "")
+    white_halo = _parse_bool_flag(job.get("white_halo"))
+    unit_rate = float(job.get("unit_rate") or 10.0)
+    mb_per_pdf = max(1.0, min(8.0, float(job.get("target_mb_per_pdf") or 4.0)))
+    t0 = time.perf_counter()
+
+    try:
+        if not tg_files:
+            raise RuntimeError("No PDF files queued.")
+
+        # If only 1 PDF in batch, route cleanly through the single-PDF 4-PNG pipeline at mb_per_pdf (4 MB)!
+        if len(tg_files) == 1:
+            one = tg_files[0]
+            mid = _tg_update_or_send(bot_tok, chat_id, mid, "⏳ Step 1/4: Downloading your PDF from Telegram…")
+            raw, dl_err = _tg_download_file_bytes(bot_tok, str(one.get("file_id") or ""))
+            if not raw:
+                raise RuntimeError(dl_err or "Could not download PDF from Telegram.")
+            res = _execute_card_pack_pipeline(
+                raw=raw,
+                filename_hint=str(one.get("filename") or "Fayda.pdf"),
+                template=template,
+                target_mb=mb_per_pdf,
+                base_name="",
+                tg_bot_token=bot_tok,
+                tg_chat_id=chat_id,
+                caption_prefix="",
+                status_msg_id=mid,
+                t_req0=t0,
+                label_color=label_color,
+                white_halo=white_halo,
+            )
+            files_list = res.get("files") if isinstance(res, dict) else []
+            primary = files_list[0] if isinstance(files_list, list) and files_list else {}
+            cb_ok = _post_supabase_callback(cb_url, {
+                "action": "botPackComplete",
+                "jobId": job_id,
+                "chatId": chat_id,
+                "botId": bot_tok.split(":", 1)[0] if ":" in bot_tok else "",
+                "sig": _sign_callback_payload(bot_tok, job_id, chat_id, True),
+                "statusMsgId": mid,
+                "name": str(res.get("name") or "Fayda") if isinstance(res, dict) else "Fayda",
+                "fcn": str(res.get("fcn") or "") if isinstance(res, dict) else "",
+                "rate": unit_rate,
+                "pdfCount": 1,
+                "targetMb": int(round(mb_per_pdf)),
+                "primaryFileId": str(primary.get("file_id") or "") if isinstance(primary, dict) else "",
+                "primaryFilename": str(primary.get("filename") or "") if isinstance(primary, dict) else "",
+                "flow": "pdf",
+            })
+            if not cb_ok:
+                if mid:
+                    _tg_delete_msg(bot_tok, chat_id, mid)
+                _tg_send_text(bot_tok, chat_id, f"✅ 4 ID Card PNGs sent! ({int(round(mb_per_pdf))} MB each)")
+            return
+
+        # Multi-PDF batch (2..15 PDFs -> chunked into sheets of up to 5 IDs per A4 sheet!)
+        chunks = [tg_files[i : i + 5] for i in range(0, len(tg_files), 5)]
+        total_ok = 0
+        all_names: List[str] = []
+        first_fcn = ""
+        primary_file_id = ""
+        primary_filename = ""
+        last_sheet_mb = int(round(mb_per_pdf))
+
+        for ch_idx, chunk in enumerate(chunks, start=1):
+            sheet_tag = f"Sheet {ch_idx}/{len(chunks)} · " if len(chunks) > 1 else ""
+            col_pairs: List[Tuple[Image.Image, Image.Image]] = []
+            gray_pairs: List[Tuple[Image.Image, Image.Image]] = []
+            chunk_names: List[str] = []
+
+            for f_idx, item in enumerate(chunk, start=1):
+                fid = str(item.get("file_id") or "").strip()
+                fname = str(item.get("filename") or f"Fayda_{f_idx}.pdf")
+                mid = _tg_update_or_send(
+                    bot_tok,
+                    chat_id,
+                    mid,
+                    f"⏳ {sheet_tag}Processing PDF {f_idx}/{len(chunk)}…",
+                )
+                raw_b, dl_err = _tg_download_file_bytes(bot_tok, fid)
+                if not raw_b:
+                    continue
+                if not _render_lock.acquire(timeout=30):
+                    raise RuntimeError("Render worker busy, please retry.")
+                try:
+                    fc, fg, bk, meta = _render_single_pdf_bytes_to_cards(
+                        raw_b,
+                        fname,
+                        template=template,
+                        label_color=label_color,
+                        white_halo=white_halo,
+                    )
+                    del raw_b
+                    col_pairs.append((fc, bk))
+                    gray_pairs.append((fg, bk))
+                    nm = str(meta.get("name") or re.sub(r"\.pdf$", "", fname, flags=re.I)).strip() or f"ID_{f_idx}"
+                    chunk_names.append(nm)
+                    all_names.append(nm)
+                    if not first_fcn and meta.get("fcn"):
+                        first_fcn = str(meta.get("fcn"))
+                    gc.collect()
+                finally:
+                    _render_lock.release()
+
+            k = len(col_pairs)
+            if k == 0:
+                continue
+            total_ok += k
+            sheet_mb = float(k) * mb_per_pdf
+            last_sheet_mb = int(round(sheet_mb))
+            batch_stem = _safe_file_stem(f"{k}_IDs_{chunk_names[0]}" if chunk_names else f"{k}_IDs", f"{k}_IDs")
+            names_preview = ", ".join(chunk_names[:3]) + (f" +{k - 3} more" if k > 3 else "")
+
+            variants = [
+                ("a4_mirror_color", f"🖨 A4 Mirrored Color ({k} IDs · {last_sheet_mb} MB)", f"a4_mirrored_color_{batch_stem}.png", lambda: build_a4_multi_sheet(col_pairs, mirrored=True)),
+                ("a4_mirror_grayscale", f"🖨 Grayscale A4 Mirrored ({k} IDs · {last_sheet_mb} MB)", f"grayscale_a4_mirrored_{batch_stem}.png", lambda: build_a4_multi_sheet(gray_pairs, mirrored=True)),
+                ("a4_normal_color", f"🎨 A4 Normal Color ({k} IDs · {last_sheet_mb} MB)", f"a4_normal_color_{batch_stem}.png", lambda: build_a4_multi_sheet(col_pairs, mirrored=False)),
+                ("a4_normal_grayscale", f"◑ A4 Normal Grayscale ({k} IDs · {last_sheet_mb} MB)", f"a4_normal_grayscale_{batch_stem}.png", lambda: build_a4_multi_sheet(gray_pairs, mirrored=False)),
+            ]
+
+            for v_idx, (vkey, vlabel, vfname, vbuilder) in enumerate(variants, start=1):
+                mid = _tg_update_or_send(
+                    bot_tok,
+                    chat_id,
+                    mid,
+                    f"⏳ {sheet_tag}Uploading {k}-ID A4 PNG ({v_idx}/4 · {last_sheet_mb} MB)…",
+                )
+                im_v = vbuilder()
+                png_b = _encode_png_fast(im_v, target_mb=sheet_mb)
+                del im_v
+                res_tg = _send_png_to_telegram(bot_tok, chat_id, vfname, png_b, f"{vlabel} · {names_preview}")
+                del png_b
+                gc.collect()
+                if not res_tg.get("ok"):
+                    raise RuntimeError(f"Telegram send failed on {vkey}: {res_tg.get('error')}")
+                if not primary_file_id and res_tg.get("file_id"):
+                    primary_file_id = str(res_tg.get("file_id"))
+                    primary_filename = vfname
+
+            col_pairs.clear()
+            gray_pairs.clear()
+            gc.collect()
+
+        if total_ok == 0:
+            raise RuntimeError("Could not process any of the sent PDF files.")
+
+        disp_title = f"{total_ok} IDs ({all_names[0]}" + (f" +{total_ok - 1} more)" if total_ok > 1 else ")")
+        total_cost = round(unit_rate * total_ok, 2)
+        cb_ok = _post_supabase_callback(cb_url, {
+            "action": "botPackComplete",
+            "jobId": job_id,
+            "chatId": chat_id,
+            "botId": bot_tok.split(":", 1)[0] if ":" in bot_tok else "",
+            "sig": _sign_callback_payload(bot_tok, job_id, chat_id, True),
+            "statusMsgId": mid,
+            "name": disp_title,
+            "fcn": first_fcn or f"{total_ok}_IDs",
+            "rate": total_cost,
+            "pdfCount": total_ok,
+            "targetMb": last_sheet_mb,
+            "primaryFileId": primary_file_id,
+            "primaryFilename": primary_filename or f"{total_ok}_IDs.png",
+            "flow": "pdf",
+        })
+        if not cb_ok:
+            if mid:
+                _tg_delete_msg(bot_tok, chat_id, mid)
+            _tg_send_text(
+                bot_tok,
+                chat_id,
+                f"✅ 4 Merged A4 PNGs sent! ({total_ok} PDFs · {last_sheet_mb} MB each)",
+            )
+    except Exception as exc:
+        err_detail = str(getattr(exc, "detail", None) or exc)[:180]
+        _tg_update_or_send(
+            bot_tok,
+            chat_id,
+            mid,
+            f"⚠️ Could not generate batch ID Card PNGs ({err_detail}). Your balance was not charged — please try again.",
+        )
+        _post_supabase_callback(cb_url, {
+            "action": "botPackFailed",
+            "jobId": job_id,
+            "chatId": chat_id,
+            "botId": bot_tok.split(":", 1)[0] if ":" in bot_tok else "",
+            "sig": _sign_callback_payload(bot_tok, job_id, chat_id, False),
+            "statusMsgId": mid,
+            "error": err_detail,
+            "flow": "pdf",
+        })
+    finally:
+        gc.collect()
+
+
+@app.post("/api/render-card-pack-batch-async", status_code=202)
+def api_render_card_pack_batch_async(
+    tg_bot_token: str = Form(...),
+    tg_chat_id: str = Form(...),
+    tg_files_json: str = Form(...),
+    template: str = Form("1"),
+    target_mb_per_pdf: float = Form(4.0),
+    status_msg_id: int = Form(0),
+    callback_url: str = Form(""),
+    unit_rate: float = Form(10.0),
+    label_color: str = Form(""),
+    white_halo: str = Form("0"),
+):
+    """Accepts 1..15 Telegram PDF file_ids in tg_files_json, spawns a daemon worker thread,
+    and returns 202 Accepted immediately (<50ms). Output PNGs scale linearly at target_mb_per_pdf (4 MB/PDF)."""
+    bot_tok = tg_bot_token.strip()
+    chat_id = tg_chat_id.strip()
+    if not bot_tok or not chat_id:
+        raise HTTPException(status_code=400, detail="tg_bot_token and tg_chat_id are required")
+    try:
+        parsed = json.loads(tg_files_json or "[]")
+        if not isinstance(parsed, list) or not parsed:
+            raise ValueError("tg_files_json must be a non-empty JSON array")
+        tg_files = [
+            {"file_id": str(x.get("file_id") or "").strip(), "filename": str(x.get("filename") or "Fayda.pdf")}
+            for x in parsed[:15]
+            if isinstance(x, dict) and str(x.get("file_id") or "").strip()
+        ]
+        if not tg_files:
+            raise ValueError("No valid file_id entries in tg_files_json")
+    except Exception as exc:
+        raise HTTPException(status_code=400, detail=f"Invalid tg_files_json: {exc}") from exc
+
+    job_id = uuid.uuid4().hex
+    job: Dict[str, object] = {
+        "job_id": job_id,
+        "tg_bot_token": bot_tok,
+        "tg_chat_id": chat_id,
+        "tg_files": tg_files,
+        "template": template,
+        "target_mb_per_pdf": float(target_mb_per_pdf or 4.0),
+        "status_msg_id": int(status_msg_id or 0),
+        "callback_url": callback_url.strip(),
+        "unit_rate": float(unit_rate or 10.0),
+        "label_color": label_color.strip(),
+        "white_halo": _parse_bool_flag(white_halo),
+    }
+    th = threading.Thread(target=_run_async_batch_pack_job, args=(job,), daemon=True)
+    th.start()
+    return {
+        "ok": True,
+        "accepted": True,
+        "version": "2.4.8",
+        "job_id": job_id,
+        "pdf_count": len(tg_files),
+        "target_mb_per_pdf": float(target_mb_per_pdf or 4.0),
     }
