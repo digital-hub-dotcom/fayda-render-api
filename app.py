@@ -56,7 +56,7 @@ POST_PROCESS_MASK = os.getenv("POST_PROCESS_MASK", "0").strip() == "1"
 FORCE_REMBG = os.getenv("FORCE_REMBG", "0").strip() == "1"
 HERE = Path(__file__).resolve().parent
 
-app = FastAPI(title="Fayda Render API", version="2.4.8")
+app = FastAPI(title="Fayda Render API", version="2.4.9")
 app.add_middleware(
     CORSMiddleware,
     allow_origins=["*"],
@@ -1693,7 +1693,7 @@ def health():
     return {
         "ok": True,
         "service": "fayda-render-api",
-        "version": "2.4.8",
+        "version": "2.4.9",
         "model": MODEL_NAME,
         "alpha_matting": ALPHA_MATTING,
         "post_process_mask": POST_PROCESS_MASK,
@@ -3049,8 +3049,64 @@ def _compose_side_by_side(front_rgb: Image.Image, back_rgb: Image.Image) -> Imag
     return pair
 
 
+_TG_PROCESSING_TEXT = "⏳ Processing..."
+_TG_LOADING_MARKUP: Dict[str, object] = {
+    "inline_keyboard": [[{"text": "⏳ Loading...", "callback_data": "tg_loading"}]]
+}
+
+
+def _tg_send_chat_action(bot_token: str, chat_id: str, action: str = "upload_document") -> None:
+    """Silent Telegram typing/uploading indicator (no visible status messages)."""
+    if not bot_token or not chat_id:
+        return
+    try:
+        payload = json.dumps({"chat_id": str(chat_id), "action": action}).encode("utf-8")
+        req = urllib.request.Request(
+            f"https://api.telegram.org/bot{bot_token}/sendChatAction",
+            data=payload,
+            headers={"Content-Type": "application/json"},
+            method="POST",
+        )
+        with urllib.request.urlopen(req, timeout=5) as _r:
+            _r.read()
+    except Exception:
+        pass
+
+
+def _tg_send_processing(bot_token: str, chat_id: str) -> int:
+    """Send a single clean '⏳ Processing...' message with an inline loading button."""
+    if not bot_token or not chat_id:
+        return 0
+    try:
+        payload = json.dumps({
+            "chat_id": str(chat_id),
+            "text": _TG_PROCESSING_TEXT,
+            "disable_web_page_preview": True,
+            "reply_markup": _TG_LOADING_MARKUP,
+        }).encode("utf-8")
+        req = urllib.request.Request(
+            f"https://api.telegram.org/bot{bot_token}/sendMessage",
+            data=payload,
+            headers={"Content-Type": "application/json"},
+            method="POST",
+        )
+        with urllib.request.urlopen(req, timeout=10) as resp:
+            j = json.loads(resp.read().decode("utf-8", errors="replace"))
+            return int(((j or {}).get("result") or {}).get("message_id") or 0)
+    except Exception:
+        return 0
+
+
+def _tg_ensure_processing(bot_token: str, chat_id: str, message_id: int) -> int:
+    """Ensure a single clean '⏳ Processing...' + loading button message exists without editing intermediate step details."""
+    _tg_send_chat_action(bot_token, chat_id, "upload_document")
+    if message_id and message_id > 0:
+        return message_id
+    return _tg_send_processing(bot_token, chat_id)
+
+
 def _tg_edit_status(bot_token: str, chat_id: str, message_id: int, text: str) -> None:
-    """Best-effort live status edit in Telegram so the user always sees real-time progress."""
+    """Best-effort status edit in Telegram (clears any inline loading button)."""
     if not bot_token or not chat_id or not message_id or message_id <= 0:
         return
     try:
@@ -3059,6 +3115,7 @@ def _tg_edit_status(bot_token: str, chat_id: str, message_id: int, text: str) ->
             "message_id": int(message_id),
             "text": text[:4000],
             "disable_web_page_preview": True,
+            "reply_markup": {"inline_keyboard": []},
         }).encode("utf-8")
         req = urllib.request.Request(
             f"https://api.telegram.org/bot{bot_token}/editMessageText",
@@ -3168,8 +3225,8 @@ def _execute_card_pack_pipeline(
     if not raw or not raw.startswith(b"%PDF"):
         raise HTTPException(status_code=400, detail="Valid Fayda PDF file required")
 
-    if direct_tg and status_msg_id:
-        _tg_edit_status(bot_tok, chat_id, status_msg_id, "⏳ Step 2/3")
+    if direct_tg:
+        _tg_send_chat_action(bot_tok, chat_id, "upload_document")
 
     if not _render_lock.acquire(timeout=25):
         raise HTTPException(status_code=503, detail="Render worker busy, please retry.")
@@ -3222,14 +3279,12 @@ def _execute_card_pack_pipeline(
         t_render_done = time.perf_counter()
 
         if direct_tg:
-            if status_msg_id:
-                _tg_edit_status(bot_tok, chat_id, status_msg_id, "⏳ Step 3/3: Uploading 4 PNGs directly to your chat (1/4)…")
+            _tg_send_chat_action(bot_tok, chat_id, "upload_document")
             sent_files: List[Dict[str, object]] = []
             t_up0 = time.perf_counter()
             pfx = f"{caption_prefix.strip()} · " if caption_prefix.strip() else ""
             for idx, (key, label, fname, builder) in enumerate(variants, start=1):
-                if status_msg_id and idx > 1:
-                    _tg_edit_status(bot_tok, chat_id, status_msg_id, f"⏳ Step 3/3: Uploading 4 PNGs directly to your chat ({idx}/4)…")
+                _tg_send_chat_action(bot_tok, chat_id, "upload_document")
                 im_v = builder()
                 png_b = _encode_png_fast(im_v, target_mb=float(target_mb or 0.0))
                 del im_v
@@ -3253,7 +3308,7 @@ def _execute_card_pack_pipeline(
             gc.collect()
             return {
                 "ok": True,
-                "version": "2.4.8",
+                "version": "2.4.9",
                 "name": disp_name,
                 "fcn": str(meta.get("fcn") or ""),
                 "cutout_mode": str(meta.get("cutout_mode") or "none"),
@@ -3354,8 +3409,7 @@ def api_render_card_pack_tg(
     if not bot_tok or not chat_id or not tg_file_id.strip():
         raise HTTPException(status_code=400, detail="tg_bot_token, tg_chat_id, and tg_file_id are required")
 
-    if mid:
-        _tg_edit_status(bot_tok, chat_id, mid, "⏳ Step 1/3: Downloading your PDF from Telegram…")
+    _tg_send_chat_action(bot_tok, chat_id, "upload_document")
 
     raw, dl_err = _tg_download_file_bytes(bot_tok, tg_file_id.strip())
     if not raw:
@@ -3437,6 +3491,7 @@ def _tg_update_or_send(bot_token: str, chat_id: str, message_id: int, text: str)
                 "message_id": int(message_id),
                 "text": text[:4000],
                 "disable_web_page_preview": True,
+                "reply_markup": {"inline_keyboard": []},
             }).encode("utf-8")
             req = urllib.request.Request(
                 f"https://api.telegram.org/bot{bot_token}/editMessageText",
@@ -3487,8 +3542,8 @@ def _run_async_pack_job(job: Dict[str, object]) -> None:
     try:
         raw: Optional[bytes] = job.get("pdf_bytes")  # type: ignore[assignment]
         tg_file_id = str(job.get("tg_file_id") or "").strip()
+        mid = _tg_ensure_processing(bot_tok, chat_id, mid)
         if not raw and tg_file_id:
-            mid = _tg_update_or_send(bot_tok, chat_id, mid, "⏳ Step 1/4: Downloading your PDF from Telegram…")
             raw, dl_err = _tg_download_file_bytes(bot_tok, tg_file_id)
             if not raw:
                 raise RuntimeError(dl_err or "Could not download PDF from Telegram.")
@@ -3617,7 +3672,7 @@ def api_render_card_pack_async(
     return {
         "ok": True,
         "accepted": True,
-        "version": "2.4.8",
+        "version": "2.4.9",
         "job_id": job_id,
     }
 
@@ -3693,9 +3748,9 @@ def _run_async_batch_pack_job(job: Dict[str, object]) -> None:
             raise RuntimeError("No PDF files queued.")
 
         # If only 1 PDF in batch, route cleanly through the single-PDF 4-PNG pipeline at mb_per_pdf (4 MB)!
+        mid = _tg_ensure_processing(bot_tok, chat_id, mid)
         if len(tg_files) == 1:
             one = tg_files[0]
-            mid = _tg_update_or_send(bot_tok, chat_id, mid, "⏳ Step 1/4: Downloading your PDF from Telegram…")
             raw, dl_err = _tg_download_file_bytes(bot_tok, str(one.get("file_id") or ""))
             if not raw:
                 raise RuntimeError(dl_err or "Could not download PDF from Telegram.")
@@ -3755,12 +3810,7 @@ def _run_async_batch_pack_job(job: Dict[str, object]) -> None:
             for f_idx, item in enumerate(chunk, start=1):
                 fid = str(item.get("file_id") or "").strip()
                 fname = str(item.get("filename") or f"Fayda_{f_idx}.pdf")
-                mid = _tg_update_or_send(
-                    bot_tok,
-                    chat_id,
-                    mid,
-                    f"⏳ {sheet_tag}Processing PDF {f_idx}/{len(chunk)}…",
-                )
+                _tg_send_chat_action(bot_tok, chat_id, "upload_document")
                 raw_b, dl_err = _tg_download_file_bytes(bot_tok, fid)
                 if not raw_b:
                     continue
@@ -3803,12 +3853,7 @@ def _run_async_batch_pack_job(job: Dict[str, object]) -> None:
             ]
 
             for v_idx, (vkey, vlabel, vfname, vbuilder) in enumerate(variants, start=1):
-                mid = _tg_update_or_send(
-                    bot_tok,
-                    chat_id,
-                    mid,
-                    f"⏳ {sheet_tag}Uploading {k}-ID A4 PNG ({v_idx}/4 · {last_sheet_mb} MB)…",
-                )
+                _tg_send_chat_action(bot_tok, chat_id, "upload_document")
                 im_v = vbuilder()
                 png_b = _encode_png_fast(im_v, target_mb=sheet_mb)
                 del im_v
@@ -3928,7 +3973,7 @@ def api_render_card_pack_batch_async(
     return {
         "ok": True,
         "accepted": True,
-        "version": "2.4.8",
+        "version": "2.4.9",
         "job_id": job_id,
         "pdf_count": len(tg_files),
         "target_mb_per_pdf": float(target_mb_per_pdf or 4.0),
